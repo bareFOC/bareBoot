@@ -17,10 +17,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_bootloader_type() -> String {
-    "bareboot".to_string()
-}
-
 fn default_system_clock() -> u32 {
     64_000_000
 }
@@ -227,13 +223,11 @@ pub fn validate_communication_ports(
     Ok(())
 }
 
-/// Unified `[bootloader]` section matching `barefoc.toml` and `bareboot.toml`.
+/// Unified `[bootloader]` section matching `barefoc.cfg` and `bareboot.cfg`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TargetBootloaderConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(rename = "type", default = "default_bootloader_type")]
-    pub bootloader_type: String,
     #[serde(default = "default_boot_window")]
     pub boot_window_ms: u32,
     #[serde(default = "default_preserve_nvm")]
@@ -252,7 +246,6 @@ impl Default for TargetBootloaderConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            bootloader_type: default_bootloader_type(),
             boot_window_ms: default_boot_window(),
             preserve_nvm: default_preserve_nvm(),
             initial_safe_pins: Vec::new(),
@@ -455,7 +448,6 @@ pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
 
     let bootloader = TargetBootloaderConfig {
         enabled: bl.enabled,
-        bootloader_type: bl.bootloader_type,
         boot_window_ms: bl.boot_window_ms,
         preserve_nvm: bl.preserve_nvm,
         initial_safe_pins: initial_safe_pins.clone(),
@@ -589,7 +581,6 @@ pub fn save_target_config(path: &Path, config: &TargetConfig) -> Result<(), Stri
         }
         text.push_str("\n[bootloader]\n");
         text.push_str(&format!("enabled: {}\n", config.bootloader.enabled));
-        text.push_str(&format!("type: {}\n", config.bootloader.bootloader_type));
         text.push_str(&format!("boot_window_ms: {}\n", config.bootloader.boot_window_ms));
         text.push_str(&format!("preserve_nvm: {}\n", config.bootloader.preserve_nvm));
         if let Some(parent) = target_file.parent() {
@@ -735,14 +726,6 @@ family: stm32h5
 system_clock_hz: 250000000
 initial_pins: PA9, ^!PC13
 
-[memory]
-flash_origin: 0x08000000
-flash_size: 131072
-bootloader_size: 8192
-app_origin: 0x08002000
-app_size: 106496
-nvm_origin: 0x0801C000
-
 [communication host]
 protocol: i3c
 role: target
@@ -752,12 +735,13 @@ bitrate: 1000000
 
 [bootloader]
 enabled: true
-type: bareboot
 boot_window_ms: 250
+
+[safety]
+max_voltage: 12.6
 
 [gate_driver]
 type: drv8311
-topology: half_bridge
 sleep_pin: PB15
 en_pin: PB1, PB0, PA7
 pwm_pin: PB5, PA9, PA8
@@ -774,8 +758,8 @@ cs_pin: !PA11
         assert_eq!(cfg.target, "stm32h503kbu6");
         assert_eq!(cfg.transport, "i3c");
         assert_eq!(cfg.memory.flash_origin, Some(0x0800_0000));
-        assert_eq!(cfg.memory.app_origin, Some(0x0800_2000));
-        assert_eq!(cfg.memory.app_size, Some(106_496));
+        assert_eq!(cfg.memory.app_origin, Some(0x0800_4000));
+        assert_eq!(cfg.memory.app_size, Some(90_112));
         assert_eq!(cfg.memory.nvm_origin, Some(0x0801_C000));
         assert_eq!(
             cfg.runtime_defaults.initial_safe_pins,
