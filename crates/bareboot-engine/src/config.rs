@@ -212,7 +212,7 @@ pub fn validate_communication_ports(
     for (port_name, port) in ports {
         port.validate(port_name)?;
         for (field_name, raw_pin) in port.pins() {
-            let (_, _, _, base) = strip_klipper_modifiers(raw_pin);
+            let base = bare_bsp::PinSpec::parse(raw_pin).pin;
             let pin = base.to_ascii_uppercase();
             if pin.is_empty() {
                 continue;
@@ -318,346 +318,45 @@ impl TargetConfig {
     }
 }
 
-type CfgSection = BTreeMap<String, String>;
-
-fn strip_cfg_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev_ws = true;
-    for (idx, ch) in line.char_indices() {
-        match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                prev_ws = false;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                prev_ws = false;
-            }
-            '#' | ';' if !in_single && !in_double && prev_ws => {
-                return line[..idx].trim_end();
-            }
-            c if c.is_whitespace() => prev_ws = true,
-            _ => prev_ws = false,
-        }
-    }
-    line.trim_end()
-}
-
-fn unquote_cfg_str(raw: &str) -> &str {
-    let s = raw.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
-}
-
-fn parse_klipper_sections(
-    text: &str,
-) -> Result<(BTreeMap<String, CfgSection>, BTreeMap<String, BTreeMap<String, CfgSection>>), String>
-{
-    let mut unnamed: BTreeMap<String, CfgSection> = BTreeMap::new();
-    let mut named: BTreeMap<String, BTreeMap<String, CfgSection>> = BTreeMap::new();
-    let mut cur_sec: Option<(String, Option<String>)> = None;
-    let mut last_key: Option<String> = None;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let stripped = strip_cfg_comment(raw_line);
-        let trimmed = stripped.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            if !trimmed.ends_with(']') {
-                return Err(format!("Line {line_no}: unclosed section header `{trimmed}`"));
-            }
-            let inner = trimmed[1..trimmed.len() - 1].trim();
-            if inner.is_empty() {
-                return Err(format!("Line {line_no}: empty section header"));
-            }
-            let parsed = if let Some((s, n)) = inner.split_once(char::is_whitespace) {
-                (s.trim().to_string(), Some(n.trim().to_string()))
-            } else if let Some((s, n)) = inner.split_once('.') {
-                (s.trim().to_string(), Some(n.trim().to_string()))
-            } else {
-                (inner.to_string(), None)
-            };
-            cur_sec = Some(parsed);
-            last_key = None;
-            continue;
-        }
-
-        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        if is_indented && !trimmed.contains(':') {
-            if let (Some((s, n)), Some(k)) = (&cur_sec, &last_key) {
-                let target = if let Some(sub) = n {
-                    named.entry(s.clone()).or_default().entry(sub.clone()).or_default()
-                } else {
-                    unnamed.entry(s.clone()).or_default()
-                };
-                if let Some(prev) = target.get_mut(k) {
-                    if !prev.is_empty() {
-                        prev.push(' ');
-                    }
-                    prev.push_str(trimmed);
-                }
-                continue;
-            }
-        }
-
-        let Some((s, n)) = &cur_sec else {
-            return Err(format!("Line {line_no}: key-value pair outside of any [section]"));
-        };
-        let Some((k, v)) = trimmed.split_once(':') else {
-            return Err(format!("Line {line_no}: expected `key: value`, found `{trimmed}`"));
-        };
-        let key = k.trim().to_string();
-        let val = unquote_cfg_str(v).to_string();
-        let target = if let Some(sub) = n {
-            named.entry(s.clone()).or_default().entry(sub.clone()).or_default()
-        } else {
-            unnamed.entry(s.clone()).or_default()
-        };
-        target.insert(key.clone(), val);
-        last_key = Some(key);
-    }
-
-    Ok((unnamed, named))
-}
-
-fn parse_u32_str(s: &str) -> Option<u32> {
-    let t = unquote_cfg_str(s);
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u32>().ok()
-    }
-}
-
-fn parse_u64_str(s: &str) -> Option<u64> {
-    let t = unquote_cfg_str(s);
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
-fn parse_u8_str(s: &str) -> Option<u8> {
-    parse_u32_str(s).map(|v| v as u8)
-}
-
-fn parse_bool_str(s: &str) -> Option<bool> {
-    let t = unquote_cfg_str(s);
-    if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn parse_cfg_pin_list(raw: &str) -> Vec<String> {
-    let inner = raw
-        .trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw)
-        .trim();
-    if inner.is_empty() {
-        return Vec::new();
-    }
-    inner
-        .split(',')
-        .map(unquote_cfg_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn map_comm_ports(
+    src: &BTreeMap<String, bare_bsp::CommunicationPortConfig>,
+) -> BTreeMap<String, TargetCommunicationPortConfig> {
+    src.iter()
+        .map(|(name, p)| {
+            (
+                name.clone(),
+                TargetCommunicationPortConfig {
+                    protocol: p.protocol.clone(),
+                    role: p.role.clone(),
+                    bootloader: p.bootloader,
+                    bitrate: p.bitrate,
+                    peripheral: p.peripheral.clone(),
+                    mux: p.mux.clone(),
+                    mux_address: p.mux_address,
+                    tx_scl_pin: p
+                        .tx_pin
+                        .as_ref()
+                        .or(p.scl_pin.as_ref())
+                        .map(|pin| pin.to_klipper_string()),
+                    rx_sda_pin: p
+                        .rx_pin
+                        .as_ref()
+                        .or(p.sda_pin.as_ref())
+                        .map(|pin| pin.to_klipper_string()),
+                    sck_pin: p.sck_pin.as_ref().map(|pin| pin.to_klipper_string()),
+                    miso_pin: p.miso_pin.as_ref().map(|pin| pin.to_klipper_string()),
+                    mosi_pin: p.mosi_pin.as_ref().map(|pin| pin.to_klipper_string()),
+                    can_enable_pin: p.can_enable_pin.as_ref().map(|pin| pin.to_klipper_string()),
+                    address: p.address,
+                },
+            )
+        })
         .collect()
 }
 
-fn strip_klipper_modifiers(spec: &str) -> (bool, bool, bool, &str) {
-    let mut rest = spec.trim();
-    let mut inverted = false;
-    let mut pull_up = false;
-    let mut pull_down = false;
-    while let Some(b) = rest.as_bytes().first().copied() {
-        match b {
-            b'!' => inverted = true,
-            b'^' => pull_up = true,
-            b'~' => pull_down = true,
-            _ => break,
-        }
-        rest = &rest[1..];
-    }
-    (inverted, pull_up, pull_down, rest.trim())
-}
-
-fn push_unique_pin(out: &mut Vec<String>, seen: &mut Vec<String>, spec: String, base_pin: &str) {
-    let key = base_pin.to_ascii_uppercase();
-    if !key.is_empty() && !seen.contains(&key) {
-        seen.push(key);
-        out.push(spec);
-    }
-}
-
-/// Auto-derive Klipper-style safe startup pins from `[gate_driver]`.
-fn derive_safe_pins_from_gate_driver(gd: &CfgSection) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = Vec::new();
-
-    for key in [
-        "sleep_pin",
-        "enable_pin",
-        "en_pin",
-        "pwm_pin",
-        "high_pwm_pin",
-        "low_pwm_pin",
-        "inl_a",
-        "inl_b",
-        "inl_c",
-        "inh_a",
-        "inh_b",
-        "inh_c",
-    ] {
-        if let Some(raw) = gd.get(key) {
-            for entry in parse_cfg_pin_list(raw) {
-                let (inverted, _pu, _pd, base) = strip_klipper_modifiers(&entry);
-                if base.is_empty() {
-                    continue;
-                }
-                let safe_spec = if inverted {
-                    base.to_string()
-                } else {
-                    format!("!{base}")
-                };
-                push_unique_pin(&mut out, &mut seen, safe_spec, base);
-            }
-        }
-    }
-
-    if let Some(raw) = gd.get("cs_pin") {
-        let (inverted, _pu, _pd, base) = strip_klipper_modifiers(raw);
-        if !base.is_empty() {
-            let safe_spec = if inverted {
-                base.to_string()
-            } else {
-                format!("!{base}")
-            };
-            push_unique_pin(&mut out, &mut seen, safe_spec, base);
-        }
-    }
-
-    if let Some(raw) = gd.get("fault_pin") {
-        let (_inv, pull_up, pull_down, base) = strip_klipper_modifiers(raw);
-        if !base.is_empty() {
-            if pull_up {
-                push_unique_pin(&mut out, &mut seen, format!("^{base}"), base);
-            } else if pull_down {
-                push_unique_pin(&mut out, &mut seen, format!("~{base}"), base);
-            }
-        }
-    }
-
-    out
-}
-
-fn merge_initial_pins(derived: Vec<String>, explicit: &[String]) -> Vec<String> {
-    let mut out = derived;
-    for exp in explicit {
-        let (_, _, _, exp_base) = strip_klipper_modifiers(exp);
-        let key = exp_base.to_ascii_uppercase();
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(pos) = out.iter().position(|d| {
-            let (_, _, _, b) = strip_klipper_modifiers(d);
-            b.to_ascii_uppercase() == key
-        }) {
-            out[pos] = exp.clone();
-        } else {
-            out.push(exp.clone());
-        }
-    }
-    out
-}
-
-/// Unified Klipper `.cfg` parser for both `bareboot.cfg` and `barefoc.cfg` using `[board]`,
-/// `[memory]`, `[communication <name>]`, `[bootloader]`, and optional `[gate_driver]`.
-pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
-    let (unnamed, named) = parse_klipper_sections(text)?;
-
-    let board_table = unnamed
-        .get("board")
-        .ok_or_else(|| "missing [board] section".to_string())?;
-    let comm_table = named.get("communication");
-    let bl_table = unnamed.get("bootloader");
-    let mem_table = unnamed.get("memory");
-    let gd_table = unnamed.get("gate_driver");
-
-    let explicit_initial_pins = board_table
-        .get("initial_pins")
-        .map(|s| parse_cfg_pin_list(s))
-        .unwrap_or_default();
-
-    let board = TargetBoardConfig {
-        name: board_table.get("name").cloned().unwrap_or_default(),
-        mcu: board_table.get("mcu").cloned().unwrap_or_default(),
-        family: board_table.get("family").cloned().unwrap_or_default(),
-        system_clock_hz: board_table
-            .get("system_clock_hz")
-            .and_then(|s| parse_u32_str(s))
-            .unwrap_or_else(default_system_clock),
-        initial_pins: explicit_initial_pins.clone(),
-    };
-
-    let target = if !board.mcu.is_empty() {
-        board.mcu.clone()
-    } else if !board.family.is_empty() {
-        board.family.clone()
-    } else {
-        board.name.clone()
-    };
-
-    let mut communication: BTreeMap<String, TargetCommunicationPortConfig> = BTreeMap::new();
-    if let Some(comm) = comm_table {
-        for (port_name, port_tbl) in comm {
-            let protocol = port_tbl
-                .get("protocol")
-                .cloned()
-                .ok_or_else(|| format!("[communication {port_name}]: missing 'protocol'"))?;
-            let role = port_tbl
-                .get("role")
-                .cloned()
-                .unwrap_or_else(|| "target".to_string());
-            let bootloader = port_tbl
-                .get("bootloader")
-                .and_then(|s| parse_bool_str(s))
-                .unwrap_or(false);
-            let port = TargetCommunicationPortConfig {
-                protocol,
-                role,
-                bootloader,
-                bitrate: port_tbl.get("bitrate").and_then(|s| parse_u32_str(s)),
-                peripheral: port_tbl.get("peripheral").cloned(),
-                mux: port_tbl.get("mux").cloned(),
-                mux_address: port_tbl.get("mux_address").and_then(|s| parse_u8_str(s)),
-                tx_scl_pin: port_tbl.get("tx_scl_pin").cloned(),
-                rx_sda_pin: port_tbl.get("rx_sda_pin").cloned(),
-                sck_pin: port_tbl.get("sck_pin").cloned(),
-                miso_pin: port_tbl.get("miso_pin").cloned(),
-                mosi_pin: port_tbl.get("mosi_pin").cloned(),
-                can_enable_pin: port_tbl.get("can_enable_pin").cloned(),
-                address: port_tbl.get("address").and_then(|s| parse_u8_str(s)),
-            };
-            communication.insert(port_name.clone(), port);
-        }
-    }
-
+fn select_primary_transport(
+    communication: &BTreeMap<String, TargetCommunicationPortConfig>,
+) -> (String, Option<u8>, Option<u32>) {
     let bl_ports: Vec<&TargetCommunicationPortConfig> =
         communication.values().filter(|p| p.bootloader).collect();
     let (transport, primary_port) = if bl_ports.len() >= 2 {
@@ -679,72 +378,117 @@ pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
             .unwrap_or_else(|| "can".to_string());
         (tr, host_p)
     };
-    let primary_address = primary_port.and_then(|p| p.address);
-    let primary_bitrate = primary_port.and_then(|p| p.bitrate);
+    (
+        transport,
+        primary_port.and_then(|p| p.address),
+        primary_port.and_then(|p| p.bitrate),
+    )
+}
 
-    let boot_window_ms = bl_table
-        .and_then(|b| b.get("boot_window_ms"))
-        .and_then(|s| parse_u32_str(s))
-        .unwrap_or_else(default_boot_window);
-    let preserve_nvm = bl_table
-        .and_then(|b| b.get("preserve_nvm"))
-        .and_then(|s| parse_bool_str(s))
-        .unwrap_or_else(default_preserve_nvm);
-    let derived_pins = gd_table
-        .map(derive_safe_pins_from_gate_driver)
-        .unwrap_or_default();
-    let initial_safe_pins = merge_initial_pins(derived_pins, &explicit_initial_pins);
+/// Unified Klipper `.cfg` parser for both `bareboot.cfg` and `barefoc.cfg` backed by `bare-bsp`.
+pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
+    let is_foc_cfg = text.contains("[gate_driver")
+        || text.contains("[sensor")
+        || text.contains("[safety]")
+        || text.contains("[defaults]");
 
-    let bootloader = TargetBootloaderConfig {
-        enabled: bl_table
-            .and_then(|b| b.get("enabled"))
-            .and_then(|s| parse_bool_str(s))
-            .unwrap_or(true),
-        bootloader_type: bl_table
-            .and_then(|b| b.get("type"))
-            .cloned()
-            .unwrap_or_else(|| "bareboot".to_string()),
-        boot_window_ms,
-        preserve_nvm,
-        initial_safe_pins: initial_safe_pins.clone(),
-        status_led: bl_table.and_then(|b| b.get("status_led")).cloned(),
-        mailbox_address: bl_table
-            .and_then(|b| b.get("mailbox_address"))
-            .and_then(|s| parse_u32_str(s)),
-        mailbox_magic: bl_table
-            .and_then(|b| b.get("mailbox_magic"))
-            .and_then(|s| parse_u64_str(s)),
+    let (board_info, comm_src, bl, mem, initial_safe_pins) = if is_foc_cfg {
+        let foc = bare_bsp::parse_barefoc_cfg(text)?;
+        let resolved: Vec<String> = foc
+            .resolved_initial_pins()
+            .into_iter()
+            .map(|r| r.spec.to_klipper_string())
+            .collect();
+        let raw_mem = bare_bsp::RawMemoryLayout {
+            flash_origin: Some(foc.memory.flash_origin),
+            flash_size: Some(foc.memory.flash_size),
+            ram_origin: Some(foc.memory.ram_origin),
+            ram_size: Some(foc.memory.ram_size),
+            bootloader_origin: foc.memory.bootloader_origin,
+            bootloader_size: foc.memory.bootloader_size,
+            app_origin: Some(foc.memory.app_origin),
+            app_size: Some(foc.memory.app_size),
+            nvm_origin: foc.memory.nvm_origin,
+            nvm_size: foc.memory.nvm_size,
+            page_size: foc.memory.page_size,
+        };
+        (foc.board, foc.communication, foc.bootloader, raw_mem, resolved)
+    } else {
+        let boot = bare_bsp::parse_bareboot_cfg(text)?;
+        let pins: Vec<String> = boot
+            .board
+            .initial_pins
+            .iter()
+            .map(|p| p.to_klipper_string())
+            .collect();
+        (boot.board, boot.communication, boot.bootloader, boot.memory, pins)
     };
 
-    let memory = if let Some(mem) = mem_table {
-        TargetMemoryConfig {
-            flash_origin: mem.get("flash_origin").and_then(|s| parse_u32_str(s)),
-            flash_size: mem.get("flash_size").and_then(|s| parse_u32_str(s)),
-            ram_origin: mem.get("ram_origin").and_then(|s| parse_u32_str(s)),
-            ram_size: mem.get("ram_size").and_then(|s| parse_u32_str(s)),
-            bootloader_origin: mem.get("bootloader_origin").and_then(|s| parse_u32_str(s)),
-            bootloader_size: mem.get("bootloader_size").and_then(|s| parse_u32_str(s)),
-            app_origin: mem.get("app_origin").and_then(|s| parse_u32_str(s)),
-            app_size: mem.get("app_size").and_then(|s| parse_u32_str(s)),
-            nvm_origin: mem.get("nvm_origin").and_then(|s| parse_u32_str(s)),
-            nvm_size: mem.get("nvm_size").and_then(|s| parse_u32_str(s)),
-            page_size: mem.get("page_size").and_then(|s| parse_u32_str(s)),
-        }
+    let explicit_initial_pins: Vec<String> = board_info
+        .initial_pins
+        .iter()
+        .map(|p| p.to_klipper_string())
+        .collect();
+
+    let board = TargetBoardConfig {
+        name: board_info.name,
+        mcu: board_info.mcu,
+        family: board_info.family,
+        system_clock_hz: if board_info.system_clock_hz == 0 {
+            default_system_clock()
+        } else {
+            board_info.system_clock_hz
+        },
+        initial_pins: explicit_initial_pins,
+    };
+
+    let target = if !board.mcu.is_empty() {
+        board.mcu.clone()
+    } else if !board.family.is_empty() {
+        board.family.clone()
     } else {
-        TargetMemoryConfig::default()
+        board.name.clone()
+    };
+
+    let communication = map_comm_ports(&comm_src);
+    let (transport, primary_address, primary_bitrate) = select_primary_transport(&communication);
+
+    let bootloader = TargetBootloaderConfig {
+        enabled: bl.enabled,
+        bootloader_type: bl.bootloader_type,
+        boot_window_ms: bl.boot_window_ms,
+        preserve_nvm: bl.preserve_nvm,
+        initial_safe_pins: initial_safe_pins.clone(),
+        status_led: bl.status_led,
+        mailbox_address: bl.mailbox_address,
+        mailbox_magic: bl.mailbox_magic,
+    };
+
+    let memory = TargetMemoryConfig {
+        flash_origin: mem.flash_origin,
+        flash_size: mem.flash_size,
+        ram_origin: mem.ram_origin,
+        ram_size: mem.ram_size,
+        bootloader_origin: mem.bootloader_origin,
+        bootloader_size: mem.bootloader_size,
+        app_origin: mem.app_origin,
+        app_size: mem.app_size,
+        nvm_origin: mem.nvm_origin,
+        nvm_size: mem.nvm_size,
+        page_size: mem.page_size,
     };
 
     let cfg = TargetConfig {
         target,
         transport,
         board,
-        communication: communication.clone(),
+        communication,
         bootloader: bootloader.clone(),
         runtime_defaults: RuntimeDefaults {
-            boot_window_ms,
+            boot_window_ms: bootloader.boot_window_ms,
             address: primary_address,
             bitrate: primary_bitrate,
-            preserve_nvm,
+            preserve_nvm: bootloader.preserve_nvm,
             initial_safe_pins,
             mailbox_address: bootloader.mailbox_address,
             mailbox_magic: bootloader.mailbox_magic,
@@ -1012,16 +756,19 @@ type: bareboot
 boot_window_ms: 250
 
 [gate_driver]
-driver_type: drv8411a
-sleep_pin: PA9
-enable_pin: !PB1
-inl_a: PB5
-inl_b: PB15
-inl_c: PA7
-inh_a: PA15
-inh_b: PA8
-inh_c: PA6
+type: drv8311
+topology: half_bridge
+sleep_pin: PB15
+en_pin: PB1, PB0, PA7
+pwm_pin: PB5, PA9, PA8
 fault_pin: ^!PB12
+
+[sensor motor]
+type: mt6701_ssi
+bus: SPI2
+clk_pin: PA12
+data_pin: PA15
+cs_pin: !PA11
 "#;
         let cfg = parse_target_config(cfg_str).unwrap();
         assert_eq!(cfg.target, "stm32h503kbu6");
@@ -1033,7 +780,7 @@ fault_pin: ^!PB12
         assert_eq!(
             cfg.runtime_defaults.initial_safe_pins,
             vec![
-                "PA9", "PB1", "!PB5", "!PB15", "!PA7", "!PA15", "!PA8", "!PA6", "^PB12", "^!PC13"
+                "!PB15", "!PB1", "!PB0", "!PA7", "!PB5", "PA9", "!PA8", "^!PC13"
             ]
         );
     }
@@ -1051,9 +798,10 @@ mcu: stm32h503
 family: stm32h5
 
 [communication host]
-protocol: multi
+protocol: i2c
 role: target
 bootloader: true
+address: 0x30
 
 [bootloader]
 boot_window_ms: 250
@@ -1062,7 +810,7 @@ boot_window_ms: 250
 
         let cfg = load_target_config(&dir).unwrap();
         assert_eq!(cfg.target, "stm32h503");
-        assert_eq!(cfg.transport, "multi");
+        assert_eq!(cfg.transport, "i2c");
         assert_eq!(cfg.bootloader.status_led, None);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1099,16 +847,16 @@ family: stm32h5
 protocol: uart
 role: target
 bootloader: true
-tx_scl_pin: PB6
-rx_sda_pin: PB7
+tx_pin: PB6
+rx_pin: PB7
 bitrate: 250000
 
 [communication i2c0]
 protocol: i2c
 role: target
 bootloader: true
-tx_scl_pin: PB6
-rx_sda_pin: PB7
+scl_pin: PB6
+sda_pin: PB7
 address: 0x30
 "#;
         let err = parse_target_config(conflict_cfg).unwrap_err();

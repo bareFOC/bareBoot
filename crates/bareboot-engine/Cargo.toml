@@ -6,6 +6,7 @@ license.workspace = true
 description = "Headless background execution and profile engine for BareBoot"
 
 [dependencies]
+bare-bsp = { path = "../../../bare-bsp", features = ["foc"] }
 bareboot-client = { path = "../../host/bareboot-client" }
 bareboot-protocol = { workspace = true }
 serde = { version = "1", features = ["derive"] }
