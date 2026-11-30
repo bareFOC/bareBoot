@@ -11,6 +11,8 @@ members = [
 ]
 exclude = [
     "targets/rp2350-usb",
+    "targets/rp2040-usb",
+    "targets/py32f072",
     "targets/ch32v203-usb",
     "tests/blink-test",
     "tests/flashprobe",

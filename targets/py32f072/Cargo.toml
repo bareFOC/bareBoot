@@ -1,0 +1,32 @@
+[package]
+name = "bareboot-py32f072"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone Puya PY32F072 BareBoot target using bareboot-arch-cortexm"
+
+[lib]
+name = "bareboot_py32f072"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bareboot-py32f072"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+bareboot-core = { path = "../../crates/bareboot-core" }
+bareboot-protocol = { path = "../../crates/bareboot-protocol" }
+bareboot-arch-cortexm = { path = "../../crates/bareboot-arch-cortexm" }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+cortex-m = "0.7.7"
+cortex-m-rt = "0.7.5"
+panic-halt = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
