@@ -12,7 +12,7 @@ mod tests {
         let dir = env::temp_dir().join("bareboot-cfg-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bareboot.toml");
+        let path = dir.join("bareboot.cfg");
         let cfg = BarebootConfig { target: "stm32g0".to_string(), transport: "can".to_string(), boot_window_ms: 250 };
         save_config(&path, &cfg).unwrap();
         let loaded = load_config(&path).unwrap();

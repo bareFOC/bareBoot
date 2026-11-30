@@ -85,7 +85,7 @@ pub struct TargetMemoryConfig {
     pub page_size: Option<u32>,
 }
 
-/// Unified `[board]` section matching `barefoc.toml` and `bareboot.toml`.
+/// Unified `[board]` section matching `barefoc.cfg` and `bareboot.cfg`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TargetBoardConfig {
     #[serde(default)]
@@ -96,6 +96,8 @@ pub struct TargetBoardConfig {
     pub family: String,
     #[serde(default = "default_system_clock")]
     pub system_clock_hz: u32,
+    #[serde(default)]
+    pub initial_pins: Vec<String>,
 }
 
 impl Default for TargetBoardConfig {
@@ -105,6 +107,7 @@ impl Default for TargetBoardConfig {
             mcu: "stm32f103".to_string(),
             family: "stm32f1".to_string(),
             system_clock_hz: default_system_clock(),
+            initial_pins: Vec::new(),
         }
     }
 }
@@ -315,61 +318,166 @@ impl TargetConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct UnifiedTomlFile<'a> {
-    board: &'a TargetBoardConfig,
-    memory: &'a TargetMemoryConfig,
-    communication: &'a BTreeMap<String, TargetCommunicationPortConfig>,
-    bootloader: &'a TargetBootloaderConfig,
+type CfgSection = BTreeMap<String, String>;
+
+fn strip_cfg_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '#' | ';' if !in_single && !in_double && prev_ws => {
+                return line[..idx].trim_end();
+            }
+            c if c.is_whitespace() => prev_ws = true,
+            _ => prev_ws = false,
+        }
+    }
+    line.trim_end()
 }
 
-fn parse_u32_val(val: &toml::Value) -> Option<u32> {
-    match val {
-        toml::Value::Integer(i) => Some(*i as u32),
-        toml::Value::String(s) => {
-            let trimmed = s.trim();
-            if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
-                trimmed.parse::<u32>().ok()
-            }
-        }
-        _ => None,
+fn unquote_cfg_str(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
     }
 }
 
-fn parse_u64_val(val: &toml::Value) -> Option<u64> {
-    match val {
-        toml::Value::Integer(i) => Some(*i as u64),
-        toml::Value::String(s) => {
-            let trimmed = s.trim();
-            if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                trimmed.parse::<u64>().ok()
-            }
+fn parse_klipper_sections(
+    text: &str,
+) -> Result<(BTreeMap<String, CfgSection>, BTreeMap<String, BTreeMap<String, CfgSection>>), String>
+{
+    let mut unnamed: BTreeMap<String, CfgSection> = BTreeMap::new();
+    let mut named: BTreeMap<String, BTreeMap<String, CfgSection>> = BTreeMap::new();
+    let mut cur_sec: Option<(String, Option<String>)> = None;
+    let mut last_key: Option<String> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let stripped = strip_cfg_comment(raw_line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        _ => None,
-    }
-}
+        if trimmed.starts_with('[') {
+            if !trimmed.ends_with(']') {
+                return Err(format!("Line {line_no}: unclosed section header `{trimmed}`"));
+            }
+            let inner = trimmed[1..trimmed.len() - 1].trim();
+            if inner.is_empty() {
+                return Err(format!("Line {line_no}: empty section header"));
+            }
+            let parsed = if let Some((s, n)) = inner.split_once(char::is_whitespace) {
+                (s.trim().to_string(), Some(n.trim().to_string()))
+            } else if let Some((s, n)) = inner.split_once('.') {
+                (s.trim().to_string(), Some(n.trim().to_string()))
+            } else {
+                (inner.to_string(), None)
+            };
+            cur_sec = Some(parsed);
+            last_key = None;
+            continue;
+        }
 
-fn parse_u8_val(val: &toml::Value) -> Option<u8> {
-    parse_u32_val(val).map(|v| v as u8)
-}
-
-fn parse_string_list(val: &toml::Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if let toml::Value::Array(arr) = val {
-        for item in arr {
-            if let toml::Value::String(s) = item {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
+        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        if is_indented && !trimmed.contains(':') {
+            if let (Some((s, n)), Some(k)) = (&cur_sec, &last_key) {
+                let target = if let Some(sub) = n {
+                    named.entry(s.clone()).or_default().entry(sub.clone()).or_default()
+                } else {
+                    unnamed.entry(s.clone()).or_default()
+                };
+                if let Some(prev) = target.get_mut(k) {
+                    if !prev.is_empty() {
+                        prev.push(' ');
+                    }
+                    prev.push_str(trimmed);
                 }
+                continue;
             }
         }
+
+        let Some((s, n)) = &cur_sec else {
+            return Err(format!("Line {line_no}: key-value pair outside of any [section]"));
+        };
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(format!("Line {line_no}: expected `key: value`, found `{trimmed}`"));
+        };
+        let key = k.trim().to_string();
+        let val = unquote_cfg_str(v).to_string();
+        let target = if let Some(sub) = n {
+            named.entry(s.clone()).or_default().entry(sub.clone()).or_default()
+        } else {
+            unnamed.entry(s.clone()).or_default()
+        };
+        target.insert(key.clone(), val);
+        last_key = Some(key);
     }
-    out
+
+    Ok((unnamed, named))
+}
+
+fn parse_u32_str(s: &str) -> Option<u32> {
+    let t = unquote_cfg_str(s);
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+fn parse_u64_str(s: &str) -> Option<u64> {
+    let t = unquote_cfg_str(s);
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+fn parse_u8_str(s: &str) -> Option<u8> {
+    parse_u32_str(s).map(|v| v as u8)
+}
+
+fn parse_bool_str(s: &str) -> Option<bool> {
+    let t = unquote_cfg_str(s);
+    if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_cfg_pin_list(raw: &str) -> Vec<String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+        .trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    inner
+        .split(',')
+        .map(unquote_cfg_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn strip_klipper_modifiers(spec: &str) -> (bool, bool, bool, &str) {
@@ -398,7 +506,7 @@ fn push_unique_pin(out: &mut Vec<String>, seen: &mut Vec<String>, spec: String, 
 }
 
 /// Auto-derive Klipper-style safe startup pins from `[gate_driver]`.
-fn derive_safe_pins_from_gate_driver(gd: &toml::map::Map<String, toml::Value>) -> Vec<String> {
+fn derive_safe_pins_from_gate_driver(gd: &CfgSection) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
 
@@ -406,6 +514,9 @@ fn derive_safe_pins_from_gate_driver(gd: &toml::map::Map<String, toml::Value>) -
         "sleep_pin",
         "enable_pin",
         "en_pin",
+        "pwm_pin",
+        "high_pwm_pin",
+        "low_pwm_pin",
         "inl_a",
         "inl_b",
         "inl_c",
@@ -413,11 +524,25 @@ fn derive_safe_pins_from_gate_driver(gd: &toml::map::Map<String, toml::Value>) -
         "inh_b",
         "inh_c",
     ] {
-        if let Some(raw) = gd.get(key).and_then(|v| v.as_str()) {
-            let (inverted, _pu, _pd, base) = strip_klipper_modifiers(raw);
-            if base.is_empty() {
-                continue;
+        if let Some(raw) = gd.get(key) {
+            for entry in parse_cfg_pin_list(raw) {
+                let (inverted, _pu, _pd, base) = strip_klipper_modifiers(&entry);
+                if base.is_empty() {
+                    continue;
+                }
+                let safe_spec = if inverted {
+                    base.to_string()
+                } else {
+                    format!("!{base}")
+                };
+                push_unique_pin(&mut out, &mut seen, safe_spec, base);
             }
+        }
+    }
+
+    if let Some(raw) = gd.get("cs_pin") {
+        let (inverted, _pu, _pd, base) = strip_klipper_modifiers(raw);
+        if !base.is_empty() {
             let safe_spec = if inverted {
                 base.to_string()
             } else {
@@ -427,7 +552,7 @@ fn derive_safe_pins_from_gate_driver(gd: &toml::map::Map<String, toml::Value>) -
         }
     }
 
-    if let Some(raw) = gd.get("fault_pin").and_then(|v| v.as_str()) {
+    if let Some(raw) = gd.get("fault_pin") {
         let (_inv, pull_up, pull_down, base) = strip_klipper_modifiers(raw);
         if !base.is_empty() {
             if pull_up {
@@ -441,41 +566,53 @@ fn derive_safe_pins_from_gate_driver(gd: &toml::map::Map<String, toml::Value>) -
     out
 }
 
-/// Unified parser for both `bareboot.toml` and `barefoc.toml` using `[board]`, `[memory]`,
-/// `[communication]`, `[bootloader]`, and optional `[gate_driver]`.
-pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
-    let val: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
-    let root = val.as_table().ok_or_else(|| "expected TOML table".to_string())?;
+fn merge_initial_pins(derived: Vec<String>, explicit: &[String]) -> Vec<String> {
+    let mut out = derived;
+    for exp in explicit {
+        let (_, _, _, exp_base) = strip_klipper_modifiers(exp);
+        let key = exp_base.to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(pos) = out.iter().position(|d| {
+            let (_, _, _, b) = strip_klipper_modifiers(d);
+            b.to_ascii_uppercase() == key
+        }) {
+            out[pos] = exp.clone();
+        } else {
+            out.push(exp.clone());
+        }
+    }
+    out
+}
 
-    let board_table = root
+/// Unified Klipper `.cfg` parser for both `bareboot.cfg` and `barefoc.cfg` using `[board]`,
+/// `[memory]`, `[communication <name>]`, `[bootloader]`, and optional `[gate_driver]`.
+pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
+    let (unnamed, named) = parse_klipper_sections(text)?;
+
+    let board_table = unnamed
         .get("board")
-        .and_then(|v| v.as_table())
         .ok_or_else(|| "missing [board] section".to_string())?;
-    let comm_table = root.get("communication").and_then(|v| v.as_table());
-    let bl_table = root.get("bootloader").and_then(|v| v.as_table());
-    let mem_table = root.get("memory").and_then(|v| v.as_table());
-    let gd_table = root.get("gate_driver").and_then(|v| v.as_table());
+    let comm_table = named.get("communication");
+    let bl_table = unnamed.get("bootloader");
+    let mem_table = unnamed.get("memory");
+    let gd_table = unnamed.get("gate_driver");
+
+    let explicit_initial_pins = board_table
+        .get("initial_pins")
+        .map(|s| parse_cfg_pin_list(s))
+        .unwrap_or_default();
 
     let board = TargetBoardConfig {
-        name: board_table
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        mcu: board_table
-            .get("mcu")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        family: board_table
-            .get("family")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
+        name: board_table.get("name").cloned().unwrap_or_default(),
+        mcu: board_table.get("mcu").cloned().unwrap_or_default(),
+        family: board_table.get("family").cloned().unwrap_or_default(),
         system_clock_hz: board_table
             .get("system_clock_hz")
-            .and_then(parse_u32_val)
+            .and_then(|s| parse_u32_str(s))
             .unwrap_or_else(default_system_clock),
+        initial_pins: explicit_initial_pins.clone(),
     };
 
     let target = if !board.mcu.is_empty() {
@@ -488,63 +625,34 @@ pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
 
     let mut communication: BTreeMap<String, TargetCommunicationPortConfig> = BTreeMap::new();
     if let Some(comm) = comm_table {
-        for (port_name, port_val) in comm {
-            let port_tbl = port_val.as_table().ok_or_else(|| {
-                format!("[communication.{port_name}] must be a TOML table")
-            })?;
+        for (port_name, port_tbl) in comm {
             let protocol = port_tbl
                 .get("protocol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("[communication.{port_name}]: missing 'protocol'"))?
-                .to_string();
+                .cloned()
+                .ok_or_else(|| format!("[communication {port_name}]: missing 'protocol'"))?;
             let role = port_tbl
                 .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("target")
-                .to_string();
+                .cloned()
+                .unwrap_or_else(|| "target".to_string());
             let bootloader = port_tbl
                 .get("bootloader")
-                .and_then(|v| v.as_bool())
+                .and_then(|s| parse_bool_str(s))
                 .unwrap_or(false);
             let port = TargetCommunicationPortConfig {
                 protocol,
                 role,
                 bootloader,
-                bitrate: port_tbl.get("bitrate").and_then(parse_u32_val),
-                peripheral: port_tbl
-                    .get("peripheral")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                mux: port_tbl
-                    .get("mux")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                mux_address: port_tbl.get("mux_address").and_then(parse_u8_val),
-                tx_scl_pin: port_tbl
-                    .get("tx_scl_pin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                rx_sda_pin: port_tbl
-                    .get("rx_sda_pin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                sck_pin: port_tbl
-                    .get("sck_pin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                miso_pin: port_tbl
-                    .get("miso_pin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                mosi_pin: port_tbl
-                    .get("mosi_pin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                can_enable_pin: port_tbl
-                    .get("can_enable_pin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                address: port_tbl.get("address").and_then(parse_u8_val),
+                bitrate: port_tbl.get("bitrate").and_then(|s| parse_u32_str(s)),
+                peripheral: port_tbl.get("peripheral").cloned(),
+                mux: port_tbl.get("mux").cloned(),
+                mux_address: port_tbl.get("mux_address").and_then(|s| parse_u8_str(s)),
+                tx_scl_pin: port_tbl.get("tx_scl_pin").cloned(),
+                rx_sda_pin: port_tbl.get("rx_sda_pin").cloned(),
+                sck_pin: port_tbl.get("sck_pin").cloned(),
+                miso_pin: port_tbl.get("miso_pin").cloned(),
+                mosi_pin: port_tbl.get("mosi_pin").cloned(),
+                can_enable_pin: port_tbl.get("can_enable_pin").cloned(),
+                address: port_tbl.get("address").and_then(|s| parse_u8_str(s)),
             };
             communication.insert(port_name.clone(), port);
         }
@@ -576,58 +684,51 @@ pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
 
     let boot_window_ms = bl_table
         .and_then(|b| b.get("boot_window_ms"))
-        .and_then(parse_u32_val)
+        .and_then(|s| parse_u32_str(s))
         .unwrap_or_else(default_boot_window);
     let preserve_nvm = bl_table
         .and_then(|b| b.get("preserve_nvm"))
-        .and_then(|v| v.as_bool())
+        .and_then(|s| parse_bool_str(s))
         .unwrap_or_else(default_preserve_nvm);
-    let initial_safe_pins = if let Some(explicit) = bl_table.and_then(|b| b.get("initial_safe_pins")) {
-        parse_string_list(explicit)
-    } else if let Some(gd) = gd_table {
-        derive_safe_pins_from_gate_driver(gd)
-    } else {
-        Vec::new()
-    };
+    let derived_pins = gd_table
+        .map(derive_safe_pins_from_gate_driver)
+        .unwrap_or_default();
+    let initial_safe_pins = merge_initial_pins(derived_pins, &explicit_initial_pins);
 
     let bootloader = TargetBootloaderConfig {
         enabled: bl_table
             .and_then(|b| b.get("enabled"))
-            .and_then(|v| v.as_bool())
+            .and_then(|s| parse_bool_str(s))
             .unwrap_or(true),
         bootloader_type: bl_table
             .and_then(|b| b.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("bareboot")
-            .to_string(),
+            .cloned()
+            .unwrap_or_else(|| "bareboot".to_string()),
         boot_window_ms,
         preserve_nvm,
         initial_safe_pins: initial_safe_pins.clone(),
-        status_led: bl_table
-            .and_then(|b| b.get("status_led"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        status_led: bl_table.and_then(|b| b.get("status_led")).cloned(),
         mailbox_address: bl_table
             .and_then(|b| b.get("mailbox_address"))
-            .and_then(parse_u32_val),
+            .and_then(|s| parse_u32_str(s)),
         mailbox_magic: bl_table
             .and_then(|b| b.get("mailbox_magic"))
-            .and_then(parse_u64_val),
+            .and_then(|s| parse_u64_str(s)),
     };
 
     let memory = if let Some(mem) = mem_table {
         TargetMemoryConfig {
-            flash_origin: mem.get("flash_origin").and_then(parse_u32_val),
-            flash_size: mem.get("flash_size").and_then(parse_u32_val),
-            ram_origin: mem.get("ram_origin").and_then(parse_u32_val),
-            ram_size: mem.get("ram_size").and_then(parse_u32_val),
-            bootloader_origin: mem.get("bootloader_origin").and_then(parse_u32_val),
-            bootloader_size: mem.get("bootloader_size").and_then(parse_u32_val),
-            app_origin: mem.get("app_origin").and_then(parse_u32_val),
-            app_size: mem.get("app_size").and_then(parse_u32_val),
-            nvm_origin: mem.get("nvm_origin").and_then(parse_u32_val),
-            nvm_size: mem.get("nvm_size").and_then(parse_u32_val),
-            page_size: mem.get("page_size").and_then(parse_u32_val),
+            flash_origin: mem.get("flash_origin").and_then(|s| parse_u32_str(s)),
+            flash_size: mem.get("flash_size").and_then(|s| parse_u32_str(s)),
+            ram_origin: mem.get("ram_origin").and_then(|s| parse_u32_str(s)),
+            ram_size: mem.get("ram_size").and_then(|s| parse_u32_str(s)),
+            bootloader_origin: mem.get("bootloader_origin").and_then(|s| parse_u32_str(s)),
+            bootloader_size: mem.get("bootloader_size").and_then(|s| parse_u32_str(s)),
+            app_origin: mem.get("app_origin").and_then(|s| parse_u32_str(s)),
+            app_size: mem.get("app_size").and_then(|s| parse_u32_str(s)),
+            nvm_origin: mem.get("nvm_origin").and_then(|s| parse_u32_str(s)),
+            nvm_size: mem.get("nvm_size").and_then(|s| parse_u32_str(s)),
+            page_size: mem.get("page_size").and_then(|s| parse_u32_str(s)),
         }
     } else {
         TargetMemoryConfig::default()
@@ -659,11 +760,11 @@ fn resolve_config_file(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     if path.is_dir() {
-        let foc = path.join("barefoc.toml");
+        let foc = path.join("barefoc.cfg");
         if foc.exists() {
             return Some(foc);
         }
-        let boot = path.join("bareboot.toml");
+        let boot = path.join("bareboot.cfg");
         if boot.exists() {
             return Some(boot);
         }
@@ -671,7 +772,7 @@ fn resolve_config_file(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Load TargetConfig supporting both `bareboot.toml` and `barefoc.toml` files or directories.
+/// Load TargetConfig supporting both `bareboot.cfg` and `barefoc.cfg` files or directories.
 pub fn load_target_config(path: &Path) -> Result<TargetConfig, String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -715,17 +816,38 @@ pub fn save_target_config(path: &Path, config: &TargetConfig) -> Result<(), Stri
     #[cfg(not(target_arch = "wasm32"))]
     {
         let target_file = if path.is_dir() {
-            path.join("bareboot.toml")
+            path.join("bareboot.cfg")
         } else {
             path.to_path_buf()
         };
-        let unified = UnifiedTomlFile {
-            board: &config.board,
-            memory: &config.memory,
-            communication: &config.communication,
-            bootloader: &config.bootloader,
-        };
-        let text = toml::to_string_pretty(&unified).map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        text.push_str("[board]\n");
+        if !config.board.name.is_empty() {
+            text.push_str(&format!("name: {}\n", config.board.name));
+        }
+        text.push_str(&format!("mcu: {}\n", config.board.mcu));
+        text.push_str(&format!("family: {}\n", config.board.family));
+        text.push_str(&format!("system_clock_hz: {}\n", config.board.system_clock_hz));
+        if !config.board.initial_pins.is_empty() {
+            text.push_str(&format!("initial_pins: {}\n", config.board.initial_pins.join(", ")));
+        }
+        for (name, port) in &config.communication {
+            text.push_str(&format!("\n[communication {name}]\n"));
+            text.push_str(&format!("protocol: {}\n", port.protocol));
+            text.push_str(&format!("role: {}\n", port.role));
+            text.push_str(&format!("bootloader: {}\n", port.bootloader));
+            if let Some(b) = port.bitrate {
+                text.push_str(&format!("bitrate: {b}\n"));
+            }
+            if let Some(a) = port.address {
+                text.push_str(&format!("address: 0x{a:X}\n"));
+            }
+        }
+        text.push_str("\n[bootloader]\n");
+        text.push_str(&format!("enabled: {}\n", config.bootloader.enabled));
+        text.push_str(&format!("type: {}\n", config.bootloader.bootloader_type));
+        text.push_str(&format!("boot_window_ms: {}\n", config.bootloader.boot_window_ms));
+        text.push_str(&format!("preserve_nvm: {}\n", config.bootloader.preserve_nvm));
         if let Some(parent) = target_file.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -760,12 +882,12 @@ pub fn save_config(path: &Path, config: &BarebootConfig) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let bitrate_line = if matches!(config.transport.as_str(), "uart" | "can" | "fdcan") {
-            "bitrate = 250000\n"
+            "bitrate: 250000\n"
         } else {
             ""
         };
         let text = format!(
-            "[board]\nmcu = \"{}\"\n\n[communication.host]\nprotocol = \"{}\"\nrole = \"target\"\nbootloader = true\n{bitrate_line}\n[bootloader]\nboot_window_ms = {}\n",
+            "[board]\nmcu: {}\n\n[communication host]\nprotocol: {}\nrole: target\nbootloader: true\n{bitrate_line}\n[bootloader]\nboot_window_ms: {}\n",
             config.target, config.transport, config.boot_window_ms
         );
         if let Some(parent) = path.parent() {
@@ -785,7 +907,7 @@ mod tests {
         let dir = env::temp_dir().join("bareboot-engine-cfg-test-roundtrip");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bareboot.toml");
+        let path = dir.join("bareboot.cfg");
         let cfg = BarebootConfig {
             target: "stm32g0".to_string(),
             transport: "can".to_string(),
@@ -799,50 +921,50 @@ mod tests {
 
     #[test]
     fn fallback_default_when_missing() {
-        let path = Path::new("/nonexistent/bareboot.toml");
+        let path = Path::new("/nonexistent/bareboot.cfg");
         let cfg = load_config(path).unwrap();
         assert_eq!(cfg.boot_window_ms, 250);
         assert_eq!(cfg.target, "stm32f103");
     }
 
     #[test]
-    fn parse_unified_bareboot_toml_sections() {
-        let toml_str = r#"
+    fn parse_unified_bareboot_cfg_sections() {
+        let cfg_str = r#"
 [board]
-name = "custom-h503"
-mcu = "stm32h503kbu6"
-family = "stm32h5"
-system_clock_hz = 250000000
+name: custom-h503
+mcu: stm32h503kbu6
+family: stm32h5
+system_clock_hz: 250000000
+initial_pins: !PB15, !PB1, !PB0, !PA7
 
 [memory]
-flash_origin = 0x08000000
-flash_size = 131072
-bootloader_origin = 0x08000000
-bootloader_size = 8192
-app_origin = 0x08002000
-app_size = 114688
-nvm_origin = 0x0801E000
-nvm_size = 8192
-page_size = 8192
+flash_origin: 0x08000000
+flash_size: 131072
+bootloader_origin: 0x08000000
+bootloader_size: 8192
+app_origin: 0x08002000
+app_size: 114688
+nvm_origin: 0x0801E000
+nvm_size: 8192
+page_size: 8192
 
-[communication.host]
-protocol = "i2c"
-role = "target"
-bootloader = true
-address = 0x30
-bitrate = 1000000
+[communication host]
+protocol: i2c
+role: target
+bootloader: true
+address: 0x30
+bitrate: 1000000
 
 [bootloader]
-enabled = true
-type = "bareboot"
-boot_window_ms = 300
-preserve_nvm = true
-initial_safe_pins = ["!PB15", "!PB1", "!PB0", "!PA7"]
-mailbox_address = 0x20007FE0
-mailbox_magic = 0x5984E3FA6CA1589B
+enabled: true
+type: bareboot
+boot_window_ms: 300
+preserve_nvm: true
+mailbox_address: 0x20007FE0
+mailbox_magic: 0x5984E3FA6CA1589B
 "#;
 
-        let cfg = parse_target_config(toml_str).unwrap();
+        let cfg = parse_target_config(cfg_str).unwrap();
         assert_eq!(cfg.target, "stm32h503kbu6");
         assert_eq!(cfg.transport, "i2c");
         assert_eq!(cfg.runtime_defaults.boot_window_ms, 300);
@@ -860,47 +982,48 @@ mailbox_magic = 0x5984E3FA6CA1589B
     }
 
     #[test]
-    fn auto_derive_safe_pins_from_barefoc_gate_driver() {
-        let toml_str = r#"
+    fn auto_derive_and_override_safe_pins_from_barefoc_gate_driver() {
+        let cfg_str = r#"
 [board]
-name = "fishyservo-stm32h5"
-mcu = "stm32h503kbu6"
-family = "stm32h5"
-system_clock_hz = 250000000
+name: fishyservo-stm32h5
+mcu: stm32h503kbu6
+family: stm32h5
+system_clock_hz: 250000000
+initial_pins: PA9, ^!PC13
 
 [memory]
-flash_origin = 0x08000000
-flash_size = 131072
-bootloader_size = 8192
-app_origin = 0x08002000
-app_size = 106496
-nvm_origin = 0x0801C000
+flash_origin: 0x08000000
+flash_size: 131072
+bootloader_size: 8192
+app_origin: 0x08002000
+app_size: 106496
+nvm_origin: 0x0801C000
 
-[communication.host]
-protocol = "i3c"
-role = "target"
-bootloader = true
-address = 0x40
-bitrate = 1000000
+[communication host]
+protocol: i3c
+role: target
+bootloader: true
+address: 0x40
+bitrate: 1000000
 
 [bootloader]
-enabled = true
-type = "bareboot"
-boot_window_ms = 250
+enabled: true
+type: bareboot
+boot_window_ms: 250
 
 [gate_driver]
-driver_type = "drv8411a"
-sleep_pin = "PA9"
-enable_pin = "!PB1"
-inl_a = "PB5"
-inl_b = "PB15"
-inl_c = "PA7"
-inh_a = "PA15"
-inh_b = "PA8"
-inh_c = "PA6"
-fault_pin = "^!PB12"
+driver_type: drv8411a
+sleep_pin: PA9
+enable_pin: !PB1
+inl_a: PB5
+inl_b: PB15
+inl_c: PA7
+inh_a: PA15
+inh_b: PA8
+inh_c: PA6
+fault_pin: ^!PB12
 "#;
-        let cfg = parse_target_config(toml_str).unwrap();
+        let cfg = parse_target_config(cfg_str).unwrap();
         assert_eq!(cfg.target, "stm32h503kbu6");
         assert_eq!(cfg.transport, "i3c");
         assert_eq!(cfg.memory.flash_origin, Some(0x0800_0000));
@@ -910,7 +1033,7 @@ fault_pin = "^!PB12"
         assert_eq!(
             cfg.runtime_defaults.initial_safe_pins,
             vec![
-                "!PA9", "PB1", "!PB5", "!PB15", "!PA7", "!PA15", "!PA8", "!PA6", "^PB12"
+                "PA9", "PB1", "!PB5", "!PB15", "!PA7", "!PA15", "!PA8", "!PA6", "^PB12", "^!PC13"
             ]
         );
     }
@@ -921,19 +1044,19 @@ fault_pin = "^!PB12"
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let foc_file = dir.join("barefoc.toml");
+        let foc_file = dir.join("barefoc.cfg");
         let text = r#"
 [board]
-mcu = "stm32h503"
-family = "stm32h5"
+mcu: stm32h503
+family: stm32h5
 
-[communication.host]
-protocol = "multi"
-role = "target"
-bootloader = true
+[communication host]
+protocol: multi
+role: target
+bootloader: true
 
 [bootloader]
-boot_window_ms = 250
+boot_window_ms: 250
 "#;
         fs::write(&foc_file, text).unwrap();
 
@@ -947,72 +1070,72 @@ boot_window_ms = 250
 
     #[test]
     fn parses_bootloader_status_led() {
-        let toml_str = r#"
+        let cfg_str = r#"
 [board]
-mcu = "stm32h503kbu6"
-family = "stm32h5"
+mcu: stm32h503kbu6
+family: stm32h5
 
-[communication.host]
-protocol = "i3c"
-role = "target"
-bootloader = true
+[communication host]
+protocol: i3c
+role: target
+bootloader: true
 
 [bootloader]
-boot_window_ms = 250
-status_led = "!PA1"
+boot_window_ms: 250
+status_led: !PA1
 "#;
-        let cfg = parse_target_config(toml_str).unwrap();
+        let cfg = parse_target_config(cfg_str).unwrap();
         assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
     }
 
     #[test]
     fn rejects_pin_conflict_and_selects_multi_transport_arbiter() {
-        let conflict_toml = r#"
+        let conflict_cfg = r#"
 [board]
-mcu = "stm32h503kbu6"
-family = "stm32h5"
+mcu: stm32h503kbu6
+family: stm32h5
 
-[communication.uart0]
-protocol = "uart"
-role = "target"
-bootloader = true
-tx_scl_pin = "PB6"
-rx_sda_pin = "PB7"
-bitrate = 250000
+[communication uart0]
+protocol: uart
+role: target
+bootloader: true
+tx_scl_pin: PB6
+rx_sda_pin: PB7
+bitrate: 250000
 
-[communication.i2c0]
-protocol = "i2c"
-role = "target"
-bootloader = true
-tx_scl_pin = "PB6"
-rx_sda_pin = "PB7"
-address = 0x30
+[communication i2c0]
+protocol: i2c
+role: target
+bootloader: true
+tx_scl_pin: PB6
+rx_sda_pin: PB7
+address: 0x30
 "#;
-        let err = parse_target_config(conflict_toml).unwrap_err();
+        let err = parse_target_config(conflict_cfg).unwrap_err();
         assert!(err.contains("Pin conflict"), "got: {err}");
 
-        let multi_toml = r#"
+        let multi_cfg = r#"
 [board]
-mcu = "stm32h503kbu6"
-family = "stm32h5"
+mcu: stm32h503kbu6
+family: stm32h5
 
-[communication.can0]
-protocol = "can"
-role = "target"
-bootloader = true
-tx_scl_pin = "PB9"
-rx_sda_pin = "PB8"
-bitrate = 1000000
+[communication can0]
+protocol: can
+role: target
+bootloader: true
+tx_scl_pin: PB9
+rx_sda_pin: PB8
+bitrate: 1000000
 
-[communication.uart0]
-protocol = "uart"
-role = "target"
-bootloader = true
-tx_scl_pin = "PA2"
-rx_sda_pin = "PA3"
-bitrate = 250000
+[communication uart0]
+protocol: uart
+role: target
+bootloader: true
+tx_scl_pin: PA2
+rx_sda_pin: PA3
+bitrate: 250000
 "#;
-        let cfg = parse_target_config(multi_toml).unwrap();
+        let cfg = parse_target_config(multi_cfg).unwrap();
         assert_eq!(cfg.transport, "multi");
         assert!(cfg.uses_multi_transport_arbiter());
         assert_eq!(cfg.bootloader_ports().len(), 2);
