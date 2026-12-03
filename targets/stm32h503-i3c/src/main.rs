@@ -239,9 +239,10 @@ const I2C_ISR_BUSY: u32 = 1 << 15;
 const I2C_CR1_PE: u32 = 1 << 0;
 #[cfg(host_i2c)]
 const I2C_OAR1_OA1EN: u32 = 1 << 15;
-// 32 MHz HSI / 400 kHz: PRESC=0, SCLDEL=15, SDADEL=8, SCLH=25, SCLL=51.
+// 32 MHz HSI, compatible with both 400 kHz Fm and 1 MHz Fm+ target mode:
+// PRESC=0 (31.25 ns), SCLDEL=3 (125 ns), SDADEL=1 (31.25 ns).
 #[cfg(host_i2c)]
-const I2C_TIMINGR_400K: u32 = (15 << 20) | (8 << 16) | (25 << 8) | 51;
+const I2C_TIMINGR_400K: u32 = (3 << 20) | (1 << 16) | (25 << 8) | 51;
 
 const UID_BASE: u32 = 0x08FF_F800;
 
@@ -891,11 +892,11 @@ impl BusTransport for I2cTargetTransport {
 
             if read_volatile(I2C_ISR) & I2C_ISR_STOPF != 0 {
                 write_volatile(I2C_ICR, I2C_ISR_STOPF);
-                if self.tx_idle {
-                    // Flush any trailing 0xFF pad byte from TXDR so the next
-                    // master read does not receive a stale 0xFF prefix.
-                    write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE);
-                }
+                // Unconditionally flush TXDR and mark TX idle so a partial or
+                // short master read never leaves a stale byte in TXDR.
+                write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE);
+                self.tx_pos = self.tx_len;
+                self.tx_idle = true;
                 // A bare 0xF0 strobe requests bootloader entry; BareBoot is
                 // already the bootloader, so just keep the boot window alive.
                 if self.rx_len == 1 && self.rx_buf[0] == I2C_CMD_ENTER_BOOTLOADER {

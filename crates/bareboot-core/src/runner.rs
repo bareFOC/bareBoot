@@ -276,6 +276,7 @@ pub struct BootRunner<
     ms_elapsed: u32,
     idle_ms: u32,
     flash_activity_ms: u32,
+    tx_drain_ms: u32,
     flash_error: bool,
     led_on: bool,
     rx_buf: [u8; 256],
@@ -295,10 +296,7 @@ impl<
         let boot_window_ms = platform.boot_window_ms();
         let idle_timeout_ms = platform.idle_timeout_ms();
         let boot_loop_guard_addr = platform.boot_loop_guard_addr();
-        let fault_rst = matches!(
-            platform.reset_reason(),
-            ResetReason::Watchdog | ResetReason::Software
-        );
+        let fault_rst = matches!(platform.reset_reason(), ResetReason::Watchdog);
         let mailbox_req = platform.read_mailbox_request();
         let boot_loop_trapped =
             boot_loop_guard_addr.map_or(false, BootLoopGuard::is_trapped);
@@ -351,6 +349,7 @@ impl<
             ms_elapsed: 0,
             idle_ms: 0,
             flash_activity_ms: 0,
+            tx_drain_ms: 0,
             flash_error: false,
             led_on: false,
             rx_buf: [0u8; 256],
@@ -415,6 +414,11 @@ impl<
             self.ms_elapsed = self.ms_elapsed.wrapping_add(1);
             self.idle_ms = self.idle_ms.saturating_add(1);
             self.flash_activity_ms = self.flash_activity_ms.saturating_sub(1);
+            if self.writer.is_completed() {
+                self.tx_drain_ms = self.tx_drain_ms.saturating_add(1);
+            } else {
+                self.tx_drain_ms = 0;
+            }
             self.sync_led();
             self.transport.on_tick_1ms();
 
@@ -513,7 +517,10 @@ impl<
             }
         }
 
-        if self.writer.is_completed() && self.transport.tx_idle() {
+        const TX_DRAIN_TIMEOUT_MS: u32 = 100;
+        if self.writer.is_completed()
+            && (self.transport.tx_idle() || self.tx_drain_ms >= TX_DRAIN_TIMEOUT_MS)
+        {
             if let Some(addr) = self.boot_loop_guard_addr {
                 BootLoopGuard::clear(addr);
             }
@@ -653,6 +660,7 @@ mod tests {
         tx_frames: [[u8; 192]; 8],
         tx_lens: [usize; 8],
         tx_count: usize,
+        stuck_tx_busy: bool,
     }
 
     impl MockTransport {
@@ -665,6 +673,7 @@ mod tests {
                 tx_frames: [[0; 192]; 8],
                 tx_lens: [0; 8],
                 tx_count: 0,
+                stuck_tx_busy: false,
             }
         }
 
@@ -693,7 +702,7 @@ mod tests {
             Ok(())
         }
         fn tx_idle(&self) -> bool {
-            true
+            !self.stuck_tx_busy
         }
     }
 
@@ -1204,5 +1213,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn software_reset_does_not_trigger_boot_loop_guard_3_strike_trap() {
+        let mut guard_slot = [0u32; 4];
+        let gaddr = guard_slot.as_mut_ptr() as usize;
+
+        for _ in 0..5 {
+            let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+            let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+            seed_valid_app(&mut app_flash, &mut commit_flash);
+
+            let platform = MockPlatform {
+                app_flash,
+                commit_flash,
+                transport: MockTransport::new(),
+                timer: MockTimer { ticks_available: 5 },
+                reset_reason: ResetReason::Software,
+                guard_addr: Some(gaddr),
+                mailbox_addr: None,
+                boot_window_ms: 2,
+                idle_timeout_ms: None,
+            };
+            let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+            assert!(!runner.is_boot_loop_trapped());
+            assert!(runner.is_boot_window_active());
+            assert_eq!(runner.step(), RunnerAction::Continue);
+            assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE));
+            assert_eq!(BootLoopGuard::read(gaddr).unwrap().attempts, 0);
+        }
+    }
+
+    #[test]
+    fn complete_jumps_after_tx_drain_timeout_when_tx_never_idles() {
+        let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+        seed_valid_app(&mut app_flash, &mut commit_flash);
+
+        let mut transport = MockTransport::new();
+        transport.stuck_tx_busy = true;
+        let mut fbuf = [0u8; 64];
+        let l1 = encode_frame(commands::CONNECT, &[], &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l1]);
+        let l2 = encode_frame(commands::COMPLETE, &[], &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l2]);
+
+        let mut mailbox = [0u32; 4];
+        mailbox[0] = (REQUEST_BOOTLOADER & 0xFFFF_FFFF) as u32;
+        mailbox[1] = (REQUEST_BOOTLOADER >> 32) as u32;
+
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 200 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: Some(mailbox.as_mut_ptr() as usize),
+            mailbox_addr: None,
+            boot_window_ms: 1500,
+            idle_timeout_ms: Some(30_000),
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        assert_eq!(runner.step(), RunnerAction::Continue); // CONNECT (tick 1)
+        assert_eq!(runner.step(), RunnerAction::Continue); // COMPLETE (tick 2)
+        for _ in 0..99 {
+            assert_eq!(runner.step(), RunnerAction::Continue);
+        }
+        assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE)); // 100th tick after COMPLETE
     }
 }
