@@ -235,7 +235,11 @@ pub struct TargetBootloaderConfig {
     #[serde(default)]
     pub initial_safe_pins: Vec<String>,
     #[serde(default)]
-    pub status_led: Option<String>,
+    pub universal_led: Option<String>,
+    #[serde(default)]
+    pub power_led: Option<String>,
+    #[serde(default)]
+    pub comm_led: Option<String>,
     #[serde(default)]
     pub mailbox_address: Option<u32>,
     #[serde(default)]
@@ -249,7 +253,9 @@ impl Default for TargetBootloaderConfig {
             boot_window_ms: default_boot_window(),
             preserve_nvm: default_preserve_nvm(),
             initial_safe_pins: Vec::new(),
-            status_led: None,
+            universal_led: None,
+            power_led: None,
+            comm_led: None,
             mailbox_address: None,
             mailbox_magic: None,
         }
@@ -423,6 +429,10 @@ pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
         .map(|p| p.to_klipper_string())
         .collect();
 
+    let universal_led = board_info.universal_led.as_ref().map(|p| p.to_klipper_string());
+    let power_led = board_info.power_led.as_ref().map(|p| p.to_klipper_string());
+    let comm_led = board_info.comm_led.as_ref().map(|p| p.to_klipper_string());
+
     let board = TargetBoardConfig {
         name: board_info.name,
         mcu: board_info.mcu,
@@ -451,7 +461,9 @@ pub fn parse_target_config(text: &str) -> Result<TargetConfig, String> {
         boot_window_ms: bl.boot_window_ms,
         preserve_nvm: bl.preserve_nvm,
         initial_safe_pins: initial_safe_pins.clone(),
-        status_led: bl.status_led,
+        universal_led,
+        power_led,
+        comm_led,
         mailbox_address: bl.mailbox_address,
         mailbox_magic: bl.mailbox_magic,
     };
@@ -728,6 +740,7 @@ initial_pins: PA9, ^!PC13
 
 [communication host]
 protocol: i3c
+peripheral: I3C2
 role: target
 bootloader: true
 address: 0x40
@@ -795,29 +808,32 @@ boot_window_ms: 250
         let cfg = load_target_config(&dir).unwrap();
         assert_eq!(cfg.target, "stm32h503");
         assert_eq!(cfg.transport, "i2c");
-        assert_eq!(cfg.bootloader.status_led, None);
+        assert_eq!(cfg.bootloader.universal_led, None);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn parses_bootloader_status_led() {
+    fn parses_board_indicator_leds() {
         let cfg_str = r#"
 [board]
 mcu: stm32h503kbu6
 family: stm32h5
+universal_led: !PA1
+comm_led: !PA0
 
 [communication host]
 protocol: i3c
+peripheral: I3C2
 role: target
 bootloader: true
 
 [bootloader]
 boot_window_ms: 250
-status_led: !PA1
 "#;
         let cfg = parse_target_config(cfg_str).unwrap();
-        assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
+        assert_eq!(cfg.bootloader.universal_led.as_deref(), Some("!PA1"));
+        assert_eq!(cfg.bootloader.comm_led.as_deref(), Some("!PA0"));
     }
 
     #[test]

@@ -111,38 +111,6 @@ fn count_bootloader_ports_from_toml(toml_text: &str) -> usize {
     count
 }
 
-fn extract_status_led_from_toml(toml_text: &str) -> Option<String> {
-    let mut in_bootloader = false;
-    for raw_line in toml_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_bootloader = line == "[bootloader]"
-                || line.starts_with("[bootloader]")
-                    && line["[bootloader]".len()..].trim_start().starts_with('#');
-            continue;
-        }
-        if !in_bootloader {
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=').or_else(|| line.split_once(':')) {
-            if key.trim() == "status_led" {
-                let val = val.trim();
-                let quote = val.chars().next()?;
-                if quote == '"' || quote == '\'' {
-                    let rest = &val[1..];
-                    if let Some(end) = rest.find(quote) {
-                        return Some(rest[..end].to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 fn parse_num_u32(raw: &str) -> Option<u32> {
     let s = raw.split('#').next()?.trim().replace('_', "");
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -275,7 +243,9 @@ struct ParsedBoardToml {
     host_scl: (char, u8),
     host_sda: (char, u8),
     host_static_addr: u8,
-    status_led: Option<String>,
+    universal_led: Option<String>,
+    power_led: Option<String>,
+    comm_led: Option<String>,
     bl_port_count: usize,
 }
 
@@ -299,17 +269,30 @@ impl Default for ParsedBoardToml {
             host_scl: ('B', 3),
             host_sda: ('B', 4),
             host_static_addr: 0x40,
-            status_led: Some("!PA1".to_string()),
+            universal_led: Some("!PA1".to_string()),
+            power_led: None,
+            comm_led: None,
             bl_port_count: 1,
         }
     }
 }
 
-fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
-    let mut cfg = ParsedBoardToml::default();
-    if let Some(led) = extract_status_led_from_toml(toml_text) {
-        cfg.status_led = Some(led);
+fn parse_optional_led_value(v_raw: &str) -> Option<String> {
+    let trimmed = v_raw.split('#').next().unwrap_or(v_raw).trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        strip_toml_str(trimmed).or_else(|| Some(trimmed.to_string()))
     }
+}
+
+fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
+    let mut cfg = ParsedBoardToml {
+        universal_led: None,
+        power_led: None,
+        comm_led: None,
+        ..ParsedBoardToml::default()
+    };
     cfg.bl_port_count = count_bootloader_ports_from_toml(toml_text);
 
     let mut section = String::new();
@@ -335,6 +318,12 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
         };
         let key = k_raw.trim();
         match section.as_str() {
+            "board" => match key {
+                "universal_led" => cfg.universal_led = parse_optional_led_value(v_raw),
+                "power_led" => cfg.power_led = parse_optional_led_value(v_raw),
+                "comm_led" => cfg.comm_led = parse_optional_led_value(v_raw),
+                _ => {}
+            },
             "memory" => match key {
                 "flash_origin" => if let Some(v) = parse_num_u32(v_raw) { cfg.flash_origin = v; },
                 "flash_size" => if let Some(v) = parse_num_u32(v_raw) { cfg.flash_size = v; },
@@ -351,7 +340,6 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
             "bootloader" => match key {
                 "mailbox_address" => if let Some(v) = parse_num_u32(v_raw) { cfg.mailbox_addr = v; },
                 "boot_window_ms" => if let Some(v) = parse_num_u32(v_raw) { cfg.boot_window_ms = v; },
-                "status_led" => cfg.status_led = if v_raw.eq_ignore_ascii_case("none") { None } else { strip_toml_str(v_raw).or_else(|| Some(v_raw.to_string())) },
                 _ => {}
             },
             "communication.host" => match key {
@@ -562,18 +550,32 @@ fn main() {
         .write_all(transport_rs.as_bytes())
         .unwrap();
 
-    let status_led_rs = match parsed.status_led.as_deref().map(str::trim) {
-        Some("") | None => {
-            "pub const STATUS_LED_CONFIG: Option<(char, u8, bool)> = None;\n".to_string()
+    let mut status_led_rs = String::new();
+    let mut seen_leds: Vec<((char, u8), &str)> = Vec::new();
+    for (const_name, field_name, spec_opt) in [
+        ("UNIVERSAL_LED_CONFIG", "universal_led", parsed.universal_led.as_deref()),
+        ("POWER_LED_CONFIG", "power_led", parsed.power_led.as_deref()),
+        ("COMM_LED_CONFIG", "comm_led", parsed.comm_led.as_deref()),
+    ] {
+        match spec_opt.map(str::trim) {
+            Some("") | None => {
+                status_led_rs.push_str(&format!(
+                    "#[allow(dead_code)]\npub const {const_name}: Option<(char, u8, bool)> = None;\n"
+                ));
+            }
+            Some(spec) => {
+                let (port, pin, active_low) = parse_status_led_pin(spec)
+                    .unwrap_or_else(|| panic!("Invalid [board].{field_name} pin: {spec}"));
+                if let Some((_, prev)) = seen_leds.iter().find(|(pp, _)| *pp == (port, pin)) {
+                    panic!("Pin conflict: [board].{field_name} (P{port}{pin}) duplicates [board].{prev}");
+                }
+                seen_leds.push(((port, pin), field_name));
+                status_led_rs.push_str(&format!(
+                    "#[allow(dead_code)]\npub const {const_name}: Option<(char, u8, bool)> = Some(('{port}', {pin}, {active_low}));\n"
+                ));
+            }
         }
-        Some(spec) => {
-            let (port, pin, active_low) = parse_status_led_pin(spec)
-                .unwrap_or_else(|| panic!("Invalid [bootloader].status_led pin: {spec}"));
-            format!(
-                "pub const STATUS_LED_CONFIG: Option<(char, u8, bool)> = Some(('{port}', {pin}, {active_low}));\n"
-            )
-        }
-    };
+    }
     File::create(out.join("status_led_generated.rs"))
         .unwrap()
         .write_all(status_led_rs.as_bytes())

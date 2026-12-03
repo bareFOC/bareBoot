@@ -450,7 +450,7 @@ impl TickTimer for SysTickTimer {
     }
 
     fn on_heartbeat(&mut self, led_on: bool) {
-        status_led_set(led_on);
+        universal_led_set(led_on);
     }
 }
 
@@ -464,6 +464,7 @@ struct I3c2Transport {
     tx_idle: bool,
     sda_low_ms: u32,
     i3c_idle_ms: u32,
+    comm_pulse_ms: u16,
 }
 
 #[cfg(host_i3c)]
@@ -479,6 +480,7 @@ impl I3c2Transport {
             tx_idle: true,
             sda_low_ms: 0,
             i3c_idle_ms: 0,
+            comm_pulse_ms: 0,
         }
     }
 }
@@ -496,6 +498,12 @@ impl BusTransport for I3c2Transport {
     }
 
     fn on_tick_1ms(&mut self) {
+        if self.comm_pulse_ms > 0 {
+            self.comm_pulse_ms -= 1;
+            if self.comm_pulse_ms == 0 {
+                comm_led_set(false);
+            }
+        }
         unsafe {
             self.i3c_idle_ms = self.i3c_idle_ms.saturating_add(1);
             let sda_low = (read_volatile(HOST_SDA_GPIO_IDR) & HOST_SDA_MASK) == 0;
@@ -611,6 +619,8 @@ impl BusTransport for I3c2Transport {
     }
 
     fn send_tx(&mut self, frame: &[u8]) -> Result<(), CoreError> {
+        self.comm_pulse_ms = 50;
+        comm_led_set(true);
         unsafe {
             self.tx_idle = false;
             write_volatile(I3C2_TGTTDR, 0);
@@ -656,7 +666,7 @@ impl BusTransport for I3c2Transport {
     }
 
     fn prepare_for_jump(&mut self) {
-        status_led_set(false);
+        all_leds_off();
         unsafe {
             reset_i3c2_bus();
             set_pin_analog(HOST_SCL_PORT, HOST_SCL_PIN);
@@ -688,6 +698,7 @@ struct I2cTargetTransport {
     tx_idle: bool,
     sda_low_ms: u32,
     fault_blink_ms: u8,
+    comm_pulse_ms: u16,
 }
 
 #[cfg(host_i2c)]
@@ -705,6 +716,7 @@ impl I2cTargetTransport {
             tx_idle: true,
             sda_low_ms: 0,
             fault_blink_ms: 0,
+            comm_pulse_ms: 0,
         }
     }
 }
@@ -795,6 +807,12 @@ impl BusTransport for I2cTargetTransport {
     }
 
     fn on_tick_1ms(&mut self) {
+        if self.comm_pulse_ms > 0 {
+            self.comm_pulse_ms -= 1;
+            if self.comm_pulse_ms == 0 {
+                comm_led_set(false);
+            }
+        }
         // SAFETY: all accesses are to the mapped I2C/GPIOB registers described
         // above; the volatile ICR write clears only error flags.
         unsafe {
@@ -806,7 +824,7 @@ impl BusTransport for I2cTargetTransport {
                 != 0;
             if (scl_low || sda_low) && (isr & I2C_ISR_BUSY) == 0 {
                 self.fault_blink_ms = self.fault_blink_ms.wrapping_add(1);
-                status_led_set((self.fault_blink_ms % 160) < 80);
+                universal_led_set((self.fault_blink_ms % 160) < 80);
             } else {
                 self.fault_blink_ms = 0;
             }
@@ -915,6 +933,8 @@ impl BusTransport for I2cTargetTransport {
     }
 
     fn send_tx(&mut self, frame: &[u8]) -> Result<(), CoreError> {
+        self.comm_pulse_ms = 50;
+        comm_led_set(true);
         let len = frame.len().min(self.tx_buf.len());
         self.tx_buf[..len].copy_from_slice(&frame[..len]);
         self.tx_len = len;
@@ -952,7 +972,7 @@ impl BusTransport for I2cTargetTransport {
     }
 
     fn prepare_for_jump(&mut self) {
-        status_led_set(false);
+        all_leds_off();
         // Tier 1 -> BareFOC address handoff: REQUEST_APP is accepted by BareFOC
         // but does NOT request bootloader re-entry on the next reset.
         write_app_handoff_mailbox(self.node_addr, SoftResetMailbox::BUS_TYPE_I2C);
@@ -1092,8 +1112,8 @@ unsafe fn reset_i3c2_bus() {
 }
 
 #[inline(always)]
-fn status_led_set(led_on: bool) {
-    if let Some((port, pin, active_low)) = STATUS_LED_CONFIG {
+fn led_set(cfg: Option<(char, u8, bool)>, led_on: bool) {
+    if let Some((port, pin, active_low)) = cfg {
         let gpio_base = GPIOA_BASE + ((port as u32) - ('A' as u32)) * 0x0400;
         let bsrr = (gpio_base + 0x18) as *mut u32;
         let drive_high = led_on ^ active_low;
@@ -1108,18 +1128,42 @@ fn status_led_set(led_on: bool) {
     }
 }
 
+#[inline(always)]
+fn universal_led_set(led_on: bool) {
+    led_set(UNIVERSAL_LED_CONFIG, led_on);
+}
+
+#[inline(always)]
+fn power_led_set(led_on: bool) {
+    led_set(POWER_LED_CONFIG, led_on);
+}
+
+#[inline(always)]
+fn comm_led_set(led_on: bool) {
+    led_set(COMM_LED_CONFIG, led_on);
+}
+
+#[inline(always)]
+fn all_leds_off() {
+    universal_led_set(false);
+    power_led_set(false);
+    comm_led_set(false);
+}
+
 fn init_clocks_and_pins() {
     unsafe {
-        // Enable FLASH, GPIO clocks (A/B + any port in INITIAL_SAFE_PINS + STATUS_LED_CONFIG), host I2C/I3C clock
+        // Enable FLASH, GPIO clocks (A/B + any port in INITIAL_SAFE_PINS + indicator LEDs), host I2C/I3C clock
         let mut gpio_clocks: u32 = 0x03; // GPIOA | GPIOB
         for sp in INITIAL_SAFE_PINS {
             if ('A'..='H').contains(&sp.port) {
                 gpio_clocks |= 1u32 << ((sp.port as u32) - ('A' as u32));
             }
         }
-        if let Some((port, _, _)) = STATUS_LED_CONFIG {
-            if ('A'..='H').contains(&port) {
-                gpio_clocks |= 1u32 << ((port as u32) - ('A' as u32));
+        for cfg in [UNIVERSAL_LED_CONFIG, POWER_LED_CONFIG, COMM_LED_CONFIG] {
+            if let Some((port, _, _)) = cfg {
+                if ('A'..='H').contains(&port) {
+                    gpio_clocks |= 1u32 << ((port as u32) - ('A' as u32));
+                }
             }
         }
         if ('A'..='H').contains(&HOST_SCL_PORT) {
@@ -1166,25 +1210,28 @@ fn init_clocks_and_pins() {
             }
         });
 
-        if let Some((port, pin, active_low)) = STATUS_LED_CONFIG {
-            if ('A'..='H').contains(&port) && pin <= 15 {
-                let gpio_base = GPIOA_BASE + ((port as u32) - ('A' as u32)) * 0x0400;
-                let moder = gpio_base as *mut u32;
-                let pupdr = (gpio_base + 0x0C) as *mut u32;
-                let bsrr = (gpio_base + 0x18) as *mut u32;
-                let shift = (pin as u32) * 2;
-                let mask = 0x03u32 << shift;
-                // Drive inactive first, then configure as push-pull output
-                let inactive_val = if active_low {
-                    1u32 << (pin as u32)
-                } else {
-                    1u32 << ((pin as u32) + 16)
-                };
-                write_volatile(bsrr, inactive_val);
-                write_volatile(pupdr, read_volatile(pupdr) & !mask);
-                write_volatile(moder, (read_volatile(moder) & !mask) | (0x01 << shift));
+        for cfg in [UNIVERSAL_LED_CONFIG, POWER_LED_CONFIG, COMM_LED_CONFIG] {
+            if let Some((port, pin, active_low)) = cfg {
+                if ('A'..='H').contains(&port) && pin <= 15 {
+                    let gpio_base = GPIOA_BASE + ((port as u32) - ('A' as u32)) * 0x0400;
+                    let moder = gpio_base as *mut u32;
+                    let pupdr = (gpio_base + 0x0C) as *mut u32;
+                    let bsrr = (gpio_base + 0x18) as *mut u32;
+                    let shift = (pin as u32) * 2;
+                    let mask = 0x03u32 << shift;
+                    // Drive inactive first, then configure as push-pull output
+                    let inactive_val = if active_low {
+                        1u32 << (pin as u32)
+                    } else {
+                        1u32 << ((pin as u32) + 16)
+                    };
+                    write_volatile(bsrr, inactive_val);
+                    write_volatile(pupdr, read_volatile(pupdr) & !mask);
+                    write_volatile(moder, (read_volatile(moder) & !mask) | (0x01 << shift));
+                }
             }
         }
+        power_led_set(true);
     }
 }
 
