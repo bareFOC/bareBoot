@@ -7,7 +7,13 @@ use bareboot_core::{
     BootRunner, BusTransport, CoreError, FlashRegion, PinMode, PollEvent, ResetReason, TickTimer,
     WatchdogFeed,
 };
-use bareboot_protocol::{ccc, SoftResetMailbox, REQUEST_BOOTLOADER};
+#[cfg(host_i3c)]
+use bareboot_protocol::ccc;
+#[cfg(host_i2c)]
+use bareboot_protocol::I2C_CMD_ENTER_BOOTLOADER;
+use bareboot_protocol::{SoftResetMailbox, REQUEST_BOOTLOADER};
+#[cfg(host_i2c)]
+use bareboot_core::runner::write_app_handoff_mailbox;
 use core::ptr::{read_volatile, write_volatile};
 use cortex_m_rt::entry;
 
@@ -16,10 +22,50 @@ include!(concat!(env!("OUT_DIR"), "/safe_pins_generated.rs"));
 include!(concat!(env!("OUT_DIR"), "/status_led_generated.rs"));
 include!(concat!(env!("OUT_DIR"), "/transport_arbiter_generated.rs"));
 
+/// Magic-tagged flash slot holding the per-board static I2C address.
+///
+/// `flash_bareboot_swd.py --addr 0xNN` locates `b"BBADDR01"` in the linked
+/// `.bin` and patches the following byte before SWD programming, so one
+/// compiled bootloader binary serves every joint. Referenced upstream:
+/// `bareBoot/scripts/flash_bareboot_swd.py`, `openspec/.../design.md` section 2.
+#[repr(C)]
+struct BarebootAddressSlot {
+    magic: [u8; 8],
+    addr: u8,
+    reserved: [u8; 3],
+}
+
+#[used]
+#[unsafe(link_section = ".rodata.bareboot_addr")]
+static HOST_STATIC_ADDR_SLOT: BarebootAddressSlot = BarebootAddressSlot {
+    magic: *b"BBADDR01",
+    addr: HOST_STATIC_ADDR,
+    reserved: [0; 3],
+};
+
+/// Resolve the active static address: patched flash slot first, then the
+/// compile-time `HOST_STATIC_ADDR`, then the silicon-UID fallback.
+///
+/// A volatile read is required so the patched byte is fetched from flash at
+/// runtime rather than constant-folded by the compiler.
+fn provisioned_static_addr(uid_words: &[u32; 3]) -> u8 {
+    // SAFETY: `HOST_STATIC_ADDR_SLOT` is a 12-byte, naturally aligned static
+    // mapped into read-only flash for the whole lifetime of the bootloader.
+    let patched = unsafe { read_volatile(core::ptr::addr_of!(HOST_STATIC_ADDR_SLOT.addr)) };
+    if (0x08..=0x77).contains(&patched) {
+        patched
+    } else if HOST_STATIC_ADDR != 0 {
+        HOST_STATIC_ADDR
+    } else {
+        bareboot_protocol::fallback_address(uid_words)
+    }
+}
+
 const BOOT_LOOP_GUARD_ADDR: usize = 0x2000_7FD0;
 const LEGACY_COOKIE_ADDR: usize = 0x2000_7FF8;
 
 const BOOTLOADER_IDLE_TIMEOUT_MS: u32 = 30_000;
+#[cfg(host_i3c)]
 const I3C2_IDLE_RESET_MS: u32 = 2_000;
 const SYSCLK_HZ: u32 = 32_000_000; // STM32H503 reset HSIDIV=/2 (32 MHz)
 
@@ -29,14 +75,34 @@ const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 
 const BLOCK_SIZE: usize = 64;
 
+#[cfg(host_i3c)]
+const SOFTWARE_VERSION: &[u8] = b"bareboot-i3c-0.2";
+#[cfg(host_i2c)]
+const SOFTWARE_VERSION: &[u8] = b"bareboot-i2c-0.3";
+
 // RCC (Non-Secure)
 const RCC_BASE: u32 = 0x4402_0C00;
+#[cfg(host_i3c)]
 const RCC_I3C_RSTR: *mut u32 = (RCC_BASE + RCC_I3C_RSTR_OFFSET) as *mut u32;
 const RCC_AHB1ENR: *mut u32 = (RCC_BASE + 0x088) as *mut u32;
 const RCC_AHB2ENR: *mut u32 = (RCC_BASE + 0x08C) as *mut u32;
+#[cfg(host_i3c)]
 const RCC_I3C_ENR: *mut u32 = (RCC_BASE + RCC_I3C_ENR_OFFSET) as *mut u32;
 const RCC_RSR: *mut u32 = (RCC_BASE + 0x0F4) as *mut u32;
+#[cfg(host_i3c)]
 const I3C_RCC_MASK: u32 = 1 << RCC_I3C_BIT;
+// Active-host RCC enable/reset aliases: I3C builds keep the original APB3/APB1L
+// I3C bit; I2C builds use APB1LRSTR/APB1LENR bits 21 (I2C1) / 22 (I2C2).
+#[cfg(host_i2c)]
+const RCC_I2C_RSTR: *mut u32 = (RCC_BASE + RCC_I2C_RSTR_OFFSET) as *mut u32;
+#[cfg(host_i2c)]
+const HOST_RCC_ENR: *mut u32 = (RCC_BASE + RCC_I2C_ENR_OFFSET) as *mut u32;
+#[cfg(host_i2c)]
+const HOST_RCC_MASK: u32 = 1 << RCC_I2C_BIT;
+#[cfg(host_i3c)]
+const HOST_RCC_ENR: *mut u32 = RCC_I3C_ENR;
+#[cfg(host_i3c)]
+const HOST_RCC_MASK: u32 = I3C_RCC_MASK;
 const RSR_RMVF: u32 = 1 << 23;
 const RSR_SFTRSTF: u32 = 1 << 28;
 const RSR_IWDGRSTF: u32 = 1 << 29;
@@ -44,6 +110,9 @@ const RSR_WWDGRSTF: u32 = 1 << 30;
 
 // GPIOA..GPIOH (Non-Secure)
 const GPIOA_BASE: u32 = 0x4202_0000;
+const HOST_SCL_GPIO_IDR: *const u32 =
+    (GPIOA_BASE + ((HOST_SCL_PORT as u32) - ('A' as u32)) * 0x0400 + 0x10) as *const u32;
+const HOST_SCL_MASK: u32 = 1 << (HOST_SCL_PIN as u32);
 const HOST_SDA_GPIO_IDR: *const u32 =
     (GPIOA_BASE + ((HOST_SDA_PORT as u32) - ('A' as u32)) * 0x0400 + 0x10) as *const u32;
 const HOST_SDA_MASK: u32 = 1 << (HOST_SDA_PIN as u32);
@@ -69,36 +138,110 @@ const IWDG_RLR: *mut u32 = (IWDG_BASE + 0x08) as *mut u32;
 const IWDG_SR: *const u32 = (IWDG_BASE + 0x0C) as *const u32;
 
 // I3C peripheral registers (base from board_config_generated.rs)
+#[cfg(host_i3c)]
 const I3C2_CFGR: *mut u32 = (I3C_BASE + 0x04) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_RDR: *const u32 = (I3C_BASE + 0x10) as *const u32;
+#[cfg(host_i3c)]
 const I3C2_TDR: *mut u32 = (I3C_BASE + 0x18) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_TGTTDR: *mut u32 = (I3C_BASE + 0x24) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_SER: *const u32 = (I3C_BASE + 0x34) as *const u32;
+#[cfg(host_i3c)]
 const I3C2_RMR: *const u32 = (I3C_BASE + 0x40) as *const u32;
+#[cfg(host_i3c)]
 const I3C2_EVR: *const u32 = (I3C_BASE + 0x50) as *const u32;
+#[cfg(host_i3c)]
 const I3C2_CEVR: *mut u32 = (I3C_BASE + 0x58) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_DEVR0: *mut u32 = (I3C_BASE + 0x60) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_MAXRLR: *mut u32 = (I3C_BASE + 0x90) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_MAXWLR: *mut u32 = (I3C_BASE + 0x94) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_TIMINGR0: *mut u32 = (I3C_BASE + 0xA0) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_TIMINGR1: *mut u32 = (I3C_BASE + 0xA4) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_TIMINGR2: *mut u32 = (I3C_BASE + 0xA8) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_BCR: *mut u32 = (I3C_BASE + 0xC0) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_DCR: *mut u32 = (I3C_BASE + 0xC4) as *mut u32;
+#[cfg(host_i3c)]
 const I3C2_EPIDR: *mut u32 = (I3C_BASE + 0xD4) as *mut u32;
 
+#[cfg(host_i3c)]
 const CFGR_RXFLUSH: u32 = 1 << 9;
+#[cfg(host_i3c)]
 const CFGR_TXFLUSH: u32 = 1 << 13;
 
 // I3C_EVR bits (verified against STM32H5 i3c_v1.rs)
+#[cfg(host_i3c)]
 const EVR_TXFEF: u32 = 1 << 1;
+#[cfg(host_i3c)]
 const EVR_TXFNFF: u32 = 1 << 4;
+#[cfg(host_i3c)]
 const EVR_RXFNEF: u32 = 1 << 5;
+#[cfg(host_i3c)]
 const EVR_FCF: u32 = 1 << 9;
+#[cfg(host_i3c)]
 const EVR_RXTGTENDF: u32 = 1 << 10;
+#[cfg(host_i3c)]
 const EVR_ERRF: u32 = 1 << 11;
+#[cfg(host_i3c)]
+const EVR_WKPF: u32 = 1 << 21;
+#[cfg(host_i3c)]
 const EVR_DAUPDF: u32 = 1 << 24;
+#[cfg(host_i3c)]
 const EVR_RSTF: u32 = 1 << 27;
+
+// Native I2C target registers (STM32H5 I2C v2; base from board_config_generated.rs).
+#[cfg(host_i2c)]
+const I2C_CR1: *mut u32 = (I2C_BASE + 0x00) as *mut u32;
+#[cfg(host_i2c)]
+const I2C_OAR1: *mut u32 = (I2C_BASE + 0x08) as *mut u32;
+#[cfg(host_i2c)]
+const I2C_TIMINGR: *mut u32 = (I2C_BASE + 0x10) as *mut u32;
+#[cfg(host_i2c)]
+const I2C_ISR: *const u32 = (I2C_BASE + 0x18) as *const u32;
+#[cfg(host_i2c)]
+const I2C_ICR: *mut u32 = (I2C_BASE + 0x1C) as *mut u32;
+#[cfg(host_i2c)]
+const I2C_RXDR: *const u32 = (I2C_BASE + 0x24) as *const u32;
+#[cfg(host_i2c)]
+const I2C_TXDR: *mut u32 = (I2C_BASE + 0x28) as *mut u32;
+
+// I2C_ISR/ICR flag bits (also used as the matching ICR *CF bit positions).
+#[cfg(host_i2c)]
+const I2C_ISR_TXE: u32 = 1 << 0;
+#[cfg(host_i2c)]
+const I2C_ISR_TXIS: u32 = 1 << 1;
+#[cfg(host_i2c)]
+const I2C_ISR_RXNE: u32 = 1 << 2;
+#[cfg(host_i2c)]
+const I2C_ISR_ADDR: u32 = 1 << 3;
+#[cfg(host_i2c)]
+const I2C_ISR_STOPF: u32 = 1 << 5;
+#[cfg(host_i2c)]
+const I2C_ISR_BERR: u32 = 1 << 8;
+#[cfg(host_i2c)]
+const I2C_ISR_ARLO: u32 = 1 << 9;
+#[cfg(host_i2c)]
+const I2C_ISR_OVR: u32 = 1 << 10;
+#[cfg(host_i2c)]
+const I2C_ISR_TIMEOUT: u32 = 1 << 12;
+#[cfg(host_i2c)]
+const I2C_ISR_BUSY: u32 = 1 << 15;
+#[cfg(host_i2c)]
+const I2C_CR1_PE: u32 = 1 << 0;
+#[cfg(host_i2c)]
+const I2C_OAR1_OA1EN: u32 = 1 << 15;
+// 32 MHz HSI / 400 kHz: PRESC=0, SCLDEL=15, SDADEL=8, SCLH=25, SCLL=51.
+#[cfg(host_i2c)]
+const I2C_TIMINGR_400K: u32 = (15 << 20) | (8 << 16) | (25 << 8) | 51;
 
 const UID_BASE: u32 = 0x08FF_F800;
 
@@ -310,6 +453,7 @@ impl TickTimer for SysTickTimer {
     }
 }
 
+#[cfg(host_i3c)]
 struct I3c2Transport {
     node_addr: u8,
     uid_mix: u32,
@@ -321,6 +465,7 @@ struct I3c2Transport {
     i3c_idle_ms: u32,
 }
 
+#[cfg(host_i3c)]
 impl I3c2Transport {
     fn new(node_addr: u8, uid_mix: u32, iwdg_active: bool) -> Self {
         init_i3c2(node_addr, uid_mix);
@@ -337,6 +482,7 @@ impl I3c2Transport {
     }
 }
 
+#[cfg(host_i3c)]
 impl BusTransport for I3c2Transport {
     fn has_activity(&mut self) -> bool {
         let evr_tick = unsafe { read_volatile(I3C2_EVR) };
@@ -361,20 +507,29 @@ impl BusTransport for I3c2Transport {
                 self.sda_low_ms = self.sda_low_ms.saturating_add(1);
             }
 
-            // Recover I3C2 either on stuck SDA (>=50 ms) or prolonged idle without DAA (>=2 s).
+            // Recover I3C2 either on stuck SDA (>=50 ms) or prolonged idle (>=2 s).
             let stuck_sda = self.sda_low_ms >= 50;
-            let idle_unassigned = self.i3c_idle_ms >= I3C2_IDLE_RESET_MS
-                && (read_volatile(I3C2_DEVR0) & 1) == 0;
+            let devr0 = read_volatile(I3C2_DEVR0);
+            let idle_unassigned = self.i3c_idle_ms >= I3C2_IDLE_RESET_MS && (devr0 & 1) == 0;
+            let idle_assigned = self.i3c_idle_ms >= I3C2_IDLE_RESET_MS && (devr0 & 1) != 0;
             if stuck_sda || idle_unassigned {
-                let prev_devr0 = read_volatile(I3C2_DEVR0);
                 reset_i3c2_bus();
                 init_i3c2(self.node_addr, self.uid_mix);
-                if stuck_sda && (prev_devr0 & 1) != 0 {
-                    write_volatile(I3C2_DEVR0, prev_devr0);
+                if stuck_sda && (devr0 & 1) != 0 {
+                    write_volatile(I3C2_DEVR0, devr0);
                 }
                 self.rx_len = 0;
                 self.tx_idle = true;
                 self.sda_low_ms = 0;
+                self.i3c_idle_ms = 0;
+            } else if idle_assigned {
+                let _ = read_volatile(I3C2_SER);
+                write_volatile(I3C2_CEVR, EVR_ERRF | EVR_WKPF | EVR_FCF | EVR_RXTGTENDF);
+                let cfgr = read_volatile(I3C2_CFGR);
+                write_volatile(I3C2_CFGR, (cfgr & !1) | CFGR_RXFLUSH | CFGR_TXFLUSH);
+                write_volatile(I3C2_CFGR, cfgr | 1);
+                self.rx_len = 0;
+                self.tx_idle = true;
                 self.i3c_idle_ms = 0;
             }
         }
@@ -406,10 +561,12 @@ impl BusTransport for I3c2Transport {
                 }
             }
 
-            if evr & EVR_ERRF != 0 {
+            if evr & (EVR_ERRF | EVR_WKPF) != 0 {
                 let _ = read_volatile(I3C2_SER);
-                write_volatile(I3C2_CEVR, EVR_ERRF);
-                write_volatile(I3C2_CFGR, read_volatile(I3C2_CFGR) | CFGR_RXFLUSH);
+                write_volatile(I3C2_CEVR, EVR_ERRF | EVR_WKPF | EVR_FCF | EVR_RXTGTENDF);
+                let cfgr = read_volatile(I3C2_CFGR);
+                write_volatile(I3C2_CFGR, (cfgr & !1) | CFGR_RXFLUSH | CFGR_TXFLUSH);
+                write_volatile(I3C2_CFGR, cfgr | 1);
                 self.rx_len = 0;
             }
 
@@ -507,11 +664,315 @@ impl BusTransport for I3c2Transport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Native I2C target transport (`#[cfg(host_i2c)]`)
+// ---------------------------------------------------------------------------
+
+/// Native I2C target transport bound to the per-board static 7-bit address.
+///
+/// Wire framing (`0x01 0x88 ... 0x99 0x03` with CRC-16/0x8408) is handled by
+/// `bareboot_protocol::scan` in `BootRunner`; this transport only moves raw
+/// bytes between the I2C peripheral and the runner's dispatch buffers.
+/// Referenced upstream: `source/Arduino-FOC` Katapult I2C target conventions
+/// and `bareBoot/docs/handsfree-app-updates.md` section 6.
+#[cfg(host_i2c)]
+struct I2cTargetTransport {
+    node_addr: u8,
+    iwdg_active: bool,
+    rx_buf: [u8; 256],
+    rx_len: usize,
+    tx_buf: [u8; 192],
+    tx_len: usize,
+    tx_pos: usize,
+    tx_idle: bool,
+    sda_low_ms: u32,
+    fault_blink_ms: u8,
+}
+
+#[cfg(host_i2c)]
+impl I2cTargetTransport {
+    fn new(node_addr: u8, iwdg_active: bool) -> Self {
+        init_i2c_target(node_addr);
+        Self {
+            node_addr,
+            iwdg_active,
+            rx_buf: [0u8; 256],
+            rx_len: 0,
+            tx_buf: [0u8; 192],
+            tx_len: 0,
+            tx_pos: 0,
+            tx_idle: true,
+            sda_low_ms: 0,
+            fault_blink_ms: 0,
+        }
+    }
+}
+
+/// Configure a host pin as open-drain (I2C requires wired-AND SCL/SDA).
+#[cfg(host_i2c)]
+fn set_pin_open_drain(port: char, pin: u8) {
+    if !('A'..='H').contains(&port) || pin > 15 {
+        return;
+    }
+    let gpio_base = GPIOA_BASE + ((port as u32) - ('A' as u32)) * 0x0400;
+    let otyper = (gpio_base + 0x04) as *mut u32;
+    let odr = (gpio_base + 0x14) as *mut u32;
+    // SAFETY: `otyper`/`odr` are registers of a valid, clock-enabled GPIO
+    // port; the read-modify-writes only touch this single pin's bits.
+    unsafe {
+        write_volatile(otyper, read_volatile(otyper) | (1u32 << pin));
+        // In AF/open-drain mode ODR still controls the output transistor.
+        // Leaving it at 0 drives SDA/SCL low forever and wedges the shared
+        // bus (target ISR BUSY stuck, controller sees no address ACK).
+        write_volatile(odr, read_volatile(odr) | (1u32 << pin));
+    }
+}
+
+/// Bind the I2C peripheral to its static address and enable it.
+#[cfg(host_i2c)]
+fn init_i2c_target(static_addr: u8) {
+    configure_af_pin(HOST_SCL_PORT, HOST_SCL_PIN, HOST_AF);
+    configure_af_pin(HOST_SDA_PORT, HOST_SDA_PIN, HOST_AF);
+    set_pin_open_drain(HOST_SCL_PORT, HOST_SCL_PIN);
+    set_pin_open_drain(HOST_SDA_PORT, HOST_SDA_PIN);
+    // SAFETY: all pointers below are STM32H503 I2C/RCC registers mapped in the
+    // non-secure peripheral address space; PE is cleared before changing
+    // OAR1/TIMINGR so no transaction can observe a half-configured peripheral.
+    unsafe {
+        write_volatile(I2C_CR1, 0);
+        write_volatile(I2C_OAR1, I2C_OAR1_OA1EN | (((static_addr as u32) & 0x7F) << 1));
+        write_volatile(I2C_TIMINGR, I2C_TIMINGR_400K);
+        write_volatile(I2C_ICR, 0xFFFF_FFFF);
+        // NOSTRETCH stays clear; the bootloader polling loop is bounded and
+        // feeds the IWDG, so any clock stretch is short and peer nodes on the
+        // shared multidrop bus are unaffected.
+        write_volatile(I2C_CR1, I2C_CR1_PE);
+    }
+}
+
+/// RCC-level reset of the I2C peripheral (used for stuck-SDA recovery).
+#[cfg(host_i2c)]
+fn reset_i2c_bus() {
+    // SAFETY: `RCC_I2C_RSTR` is the APB1LRSTR register for the selected I2C
+    // instance; toggling only its reset bit cannot affect unrelated peripherals.
+    unsafe {
+        write_volatile(I2C_CR1, 0);
+        let rstr = read_volatile(RCC_I2C_RSTR);
+        write_volatile(RCC_I2C_RSTR, rstr | HOST_RCC_MASK);
+        for _ in 0..8 {
+            cortex_m::asm::nop();
+        }
+        write_volatile(RCC_I2C_RSTR, rstr & !HOST_RCC_MASK);
+    }
+}
+
+/// Recover from BERR/OVR/ARLO/TIMEOUT with a `PE = 0 -> 1` toggle.
+#[cfg(host_i2c)]
+fn recover_i2c_target(static_addr: u8) {
+    // SAFETY: I2C register block is mapped and clock-enabled; disabling PE
+    // before rewriting OAR1/TIMINGR is the documented error-recovery sequence.
+    unsafe {
+        write_volatile(I2C_CR1, 0);
+        write_volatile(I2C_ICR, 0xFFFF_FFFF);
+        for _ in 0..8 {
+            cortex_m::asm::nop();
+        }
+        write_volatile(I2C_OAR1, I2C_OAR1_OA1EN | (((static_addr as u32) & 0x7F) << 1));
+        write_volatile(I2C_TIMINGR, I2C_TIMINGR_400K);
+        write_volatile(I2C_CR1, I2C_CR1_PE);
+    }
+}
+
+#[cfg(host_i2c)]
+impl BusTransport for I2cTargetTransport {
+    fn has_activity(&mut self) -> bool {
+        // Raw I2C address matches / RXNE / TXIS from host app register polling
+        // must NOT reset `idle_ms` or keep the bootloader alive; only valid
+        // BareBoot frames (handled in `BootRunner::step`) or an explicit 0xF0
+        // strobe reset the idle window.
+        false
+    }
+
+    fn on_tick_1ms(&mut self) {
+        // SAFETY: all accesses are to the mapped I2C/GPIOB registers described
+        // above; the volatile ICR write clears only error flags.
+        unsafe {
+            let isr = read_volatile(I2C_ISR);
+            let scl_low = (read_volatile(HOST_SCL_GPIO_IDR) & HOST_SCL_MASK) == 0;
+            let sda_low = (read_volatile(HOST_SDA_GPIO_IDR) & HOST_SDA_MASK) == 0;
+            let bus_progress = (isr
+                & (I2C_ISR_ADDR | I2C_ISR_RXNE | I2C_ISR_TXIS | I2C_ISR_STOPF | I2C_ISR_BUSY))
+                != 0;
+            if (scl_low || sda_low) && (isr & I2C_ISR_BUSY) == 0 {
+                self.fault_blink_ms = self.fault_blink_ms.wrapping_add(1);
+                status_led_set((self.fault_blink_ms % 160) < 80);
+            } else {
+                self.fault_blink_ms = 0;
+            }
+            if !sda_low || bus_progress {
+                self.sda_low_ms = 0;
+            } else {
+                self.sda_low_ms = self.sda_low_ms.saturating_add(1);
+            }
+
+            let errors = I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR | I2C_ISR_TIMEOUT;
+            if isr & errors != 0 {
+                write_volatile(I2C_ICR, isr & errors);
+                recover_i2c_target(self.node_addr);
+                self.rx_len = 0;
+                self.tx_len = 0;
+                self.tx_pos = 0;
+                self.tx_idle = true;
+            }
+
+            if self.sda_low_ms >= 50 {
+                reset_i2c_bus();
+                init_i2c_target(self.node_addr);
+                self.rx_len = 0;
+                self.tx_len = 0;
+                self.tx_pos = 0;
+                self.tx_idle = true;
+                self.sda_low_ms = 0;
+            }
+        }
+    }
+
+    fn poll_rx(&mut self, buf: &mut [u8]) -> PollEvent {
+        // SAFETY: I2C_ISR/RXDR/TXDR/ICR are mapped peripheral registers; all
+        // writes are to write-1-to-clear ICR bits or the TXDR data register.
+        unsafe {
+            let isr = read_volatile(I2C_ISR);
+            let errors = I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR | I2C_ISR_TIMEOUT;
+            if isr & errors != 0 {
+                write_volatile(I2C_ICR, isr & errors);
+                recover_i2c_target(self.node_addr);
+                self.rx_len = 0;
+                self.tx_len = 0;
+                self.tx_pos = 0;
+                self.tx_idle = true;
+                return PollEvent::BusReset;
+            }
+
+            if read_volatile(I2C_ISR) & I2C_ISR_ADDR != 0 {
+                // Release the address-match clock stretch; the hardware then
+                // raises RXNE (write phase) or TXIS (read phase). Do NOT emit
+                // `PollEvent::BusActivity` here so normal app polling cannot
+                // cancel `boot_window_active` or starve `jump_to_app`.
+                write_volatile(I2C_ICR, I2C_ISR_ADDR);
+            }
+
+            // Feed bytes for an in-flight master read (TXIS is set per byte).
+            // Pad with 0xFF if the master clocks more bytes than `tx_len` so
+            // STM32H503 never stretches SCL indefinitely.
+            while read_volatile(I2C_ISR) & I2C_ISR_TXIS != 0 {
+                let byte = if self.tx_pos < self.tx_len {
+                    let b = self.tx_buf[self.tx_pos];
+                    self.tx_pos += 1;
+                    if self.tx_pos >= self.tx_len {
+                        self.tx_idle = true;
+                    }
+                    b
+                } else {
+                    0xFF
+                };
+                write_volatile(I2C_TXDR, byte as u32);
+            }
+
+            while read_volatile(I2C_ISR) & I2C_ISR_RXNE != 0 {
+                let b = (read_volatile(I2C_RXDR) & 0xFF) as u8;
+                if self.rx_len < self.rx_buf.len() {
+                    self.rx_buf[self.rx_len] = b;
+                    self.rx_len += 1;
+                }
+                if self.iwdg_active {
+                    iwdg_feed();
+                }
+            }
+
+            if read_volatile(I2C_ISR) & I2C_ISR_STOPF != 0 {
+                write_volatile(I2C_ICR, I2C_ISR_STOPF);
+                if self.tx_idle {
+                    // Flush any trailing 0xFF pad byte from TXDR so the next
+                    // master read does not receive a stale 0xFF prefix.
+                    write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE);
+                }
+                // A bare 0xF0 strobe requests bootloader entry; BareBoot is
+                // already the bootloader, so just keep the boot window alive.
+                if self.rx_len == 1 && self.rx_buf[0] == I2C_CMD_ENTER_BOOTLOADER {
+                    self.rx_len = 0;
+                    return PollEvent::BusActivity;
+                }
+                if self.rx_len > 0 {
+                    let copy_len = self.rx_len.min(buf.len());
+                    buf[..copy_len].copy_from_slice(&self.rx_buf[..copy_len]);
+                    self.rx_len = 0;
+                    return PollEvent::Frame(copy_len);
+                }
+            }
+            PollEvent::None
+        }
+    }
+
+    fn send_tx(&mut self, frame: &[u8]) -> Result<(), CoreError> {
+        let len = frame.len().min(self.tx_buf.len());
+        self.tx_buf[..len].copy_from_slice(&frame[..len]);
+        self.tx_len = len;
+        self.tx_pos = 0;
+        self.tx_idle = false;
+        // SAFETY: Writing `I2C_ISR_TXE` flushes any stale byte from `I2C_TXDR`
+        // so the upcoming master read begins cleanly at `tx_buf[0]`.
+        unsafe {
+            write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE);
+        }
+        Ok(())
+    }
+
+    fn tx_idle(&self) -> bool {
+        self.tx_idle
+    }
+
+    fn wait_tx_drain(&mut self) {
+        let mut spins: u32 = 0;
+        while self.tx_pos < self.tx_len && spins < 2_000_000 {
+            if self.iwdg_active {
+                iwdg_feed();
+            }
+            // SAFETY: I2C_ISR is a read-only status register.
+            if unsafe { read_volatile(I2C_ISR) } & I2C_ISR_TXIS != 0 && self.tx_pos < self.tx_len {
+                // SAFETY: TXDR is the I2C transmit data register.
+                unsafe { write_volatile(I2C_TXDR, self.tx_buf[self.tx_pos] as u32) };
+                self.tx_pos += 1;
+            }
+            spins += 1;
+        }
+        for _ in 0..100_000 {
+            cortex_m::asm::nop();
+        }
+    }
+
+    fn prepare_for_jump(&mut self) {
+        status_led_set(false);
+        // Tier 1 -> BareFOC address handoff: REQUEST_APP is accepted by BareFOC
+        // but does NOT request bootloader re-entry on the next reset.
+        write_app_handoff_mailbox(self.node_addr, SoftResetMailbox::BUS_TYPE_I2C);
+        // SAFETY: the I2C_CR1 register is mapped and the two GPIO pins are
+        // owned by this bootloader; dropping to analog releases the bus.
+        unsafe {
+            write_volatile(I2C_CR1, 0);
+            set_pin_analog(HOST_SCL_PORT, HOST_SCL_PIN);
+            set_pin_analog(HOST_SDA_PORT, HOST_SDA_PIN);
+        }
+    }
+}
+
 struct Stm32H5Platform {
     uid: [u8; 12],
     reset_reason: ResetReason,
     mailbox_req: bool,
+    #[cfg(host_i3c)]
     transport: I3c2Transport,
+    #[cfg(host_i2c)]
+    transport: I2cTargetTransport,
     iwdg_active: bool,
     timer: SysTickTimer,
 }
@@ -519,7 +980,10 @@ struct Stm32H5Platform {
 impl BootPlatform for Stm32H5Platform {
     type Flash = Stm32H5FlashRegion;
     type CommitFlash = Stm32H5FlashRegion;
+    #[cfg(host_i3c)]
     type Transport = I3c2Transport;
+    #[cfg(host_i2c)]
+    type Transport = I2cTargetTransport;
     type Watchdog = IwdgWatchdog;
     type Timer = SysTickTimer;
     type Arch = CortexMArch;
@@ -531,7 +995,7 @@ impl BootPlatform for Stm32H5Platform {
             app_end: APP_END,
             block_size: BLOCK_SIZE,
             mcu_type: b"stm32h503kb",
-            software_version: b"bareboot-i3c-0.2",
+            software_version: SOFTWARE_VERSION,
             uid: self.uid,
         }
     }
@@ -613,6 +1077,7 @@ fn read_mailbox_request(fallback_addr: u8) -> (bool, u8) {
     (legacy || stack_cookie, fallback_addr)
 }
 
+#[cfg(host_i3c)]
 unsafe fn reset_i3c2_bus() {
     unsafe {
         write_volatile(I3C2_CFGR, 0);
@@ -644,7 +1109,7 @@ fn status_led_set(led_on: bool) {
 
 fn init_clocks_and_pins() {
     unsafe {
-        // Enable FLASH, GPIO clocks (A/B + any port in INITIAL_SAFE_PINS + STATUS_LED_CONFIG), I3C2 clock
+        // Enable FLASH, GPIO clocks (A/B + any port in INITIAL_SAFE_PINS + STATUS_LED_CONFIG), host I2C/I3C clock
         let mut gpio_clocks: u32 = 0x03; // GPIOA | GPIOB
         for sp in INITIAL_SAFE_PINS {
             if ('A'..='H').contains(&sp.port) {
@@ -664,8 +1129,8 @@ fn init_clocks_and_pins() {
         }
         write_volatile(RCC_AHB1ENR, read_volatile(RCC_AHB1ENR) | (1 << 8) | (1 << 31));
         write_volatile(RCC_AHB2ENR, read_volatile(RCC_AHB2ENR) | gpio_clocks);
-        write_volatile(RCC_I3C_ENR, read_volatile(RCC_I3C_ENR) | I3C_RCC_MASK);
-        let _ = read_volatile(RCC_I3C_ENR);
+        write_volatile(HOST_RCC_ENR, read_volatile(HOST_RCC_ENR) | HOST_RCC_MASK);
+        let _ = read_volatile(HOST_RCC_ENR);
 
         // Apply configured safe pin states immediately on reset before peripheral init
         apply_safe_pins(INITIAL_SAFE_PINS, &mut |port, pin, mode| {
@@ -755,6 +1220,7 @@ fn configure_af_pin(port: char, pin: u8, af: u8) {
     }
 }
 
+#[cfg(host_i3c)]
 fn init_i3c2(static_addr: u8, uid_mix: u32) {
     unsafe {
         configure_af_pin(HOST_SCL_PORT, HOST_SCL_PIN, HOST_AF);
@@ -764,7 +1230,10 @@ fn init_i3c2(static_addr: u8, uid_mix: u32) {
         write_volatile(I3C2_CFGR, (1 << 3) | (1 << 4)); // RSTPTRN | EXITPTRN
         write_volatile(I3C2_BCR, 0x06);
         write_volatile(I3C2_DCR, 0x63);
-        write_volatile(I3C2_EPIDR, (0x0114 << 17) | (uid_mix & 0xFFFF));
+        let fold = uid_mix ^ (uid_mix >> 16);
+        let fold = fold ^ (fold >> 8);
+        let nibble = (fold ^ (fold >> 4)) & 0x0F;
+        write_volatile(I3C2_EPIDR, (0x0104 << 17) | (nibble << 12));
         // Leave DAVAL=0 so ENTDAA assigns dynamic address cleanly
         write_volatile(I3C2_DEVR0, (static_addr as u32 & 0x7F) << 1);
         write_volatile(I3C2_MAXRLR, 128);
@@ -801,12 +1270,10 @@ fn main() -> ! {
     for i in 0..3 {
         uid[i * 4..i * 4 + 4].copy_from_slice(&uid_words[i].to_le_bytes());
     }
+    #[cfg(host_i3c)]
     let uid_mix = uid_words[0] ^ uid_words[1] ^ uid_words[2];
-    let fallback_addr = if HOST_STATIC_ADDR != 0 {
-        HOST_STATIC_ADDR
-    } else {
-        bareboot_protocol::fallback_address(&uid_words)
-    };
+    // Patched flash slot wins; then compile-time default; then UID fallback.
+    let fallback_addr = provisioned_static_addr(&uid_words);
 
     let (mailbox_req, node_addr) = read_mailbox_request(fallback_addr);
 
@@ -820,7 +1287,10 @@ fn main() -> ! {
         uid,
         reset_reason,
         mailbox_req,
+        #[cfg(host_i3c)]
         transport: I3c2Transport::new(node_addr, uid_mix, iwdg_rst),
+        #[cfg(host_i2c)]
+        transport: I2cTargetTransport::new(node_addr, iwdg_rst),
         iwdg_active: iwdg_rst,
         timer: SysTickTimer::init(),
     };

@@ -127,7 +127,7 @@ fn extract_status_led_from_toml(toml_text: &str) -> Option<String> {
         if !in_bootloader {
             continue;
         }
-        if let Some((key, val)) = line.split_once('=') {
+        if let Some((key, val)) = line.split_once('=').or_else(|| line.split_once(':')) {
             if key.trim() == "status_led" {
                 let val = val.trim();
                 let quote = val.chars().next()?;
@@ -154,14 +154,21 @@ fn parse_num_u32(raw: &str) -> Option<u32> {
 
 fn strip_toml_str(raw: &str) -> Option<String> {
     let val = raw.split('#').next()?.trim();
+    if val.is_empty() {
+        return None;
+    }
     let quote = val.chars().next()?;
     if quote == '"' || quote == '\'' {
         let rest = &val[1..];
         if let Some(end) = rest.find(quote) {
             return Some(rest[..end].to_string());
         }
+        None
+    } else {
+        // Bare-token values (`protocol: i2c`, `peripheral: I2C2`) are accepted
+        // alongside quoted TOML strings by the bareboot.cfg dialect.
+        Some(val.to_string())
     }
-    None
 }
 
 fn pin_spec_to_safe_inactive(spec: &str) -> Option<(char, u8, &'static str)> {
@@ -263,6 +270,7 @@ struct ParsedBoardToml {
     page_size: u32,
     mailbox_addr: u32,
     boot_window_ms: u32,
+    host_protocol: String,
     host_peripheral: String,
     host_scl: (char, u8),
     host_sda: (char, u8),
@@ -285,6 +293,8 @@ impl Default for ParsedBoardToml {
             page_size: 8_192,
             mailbox_addr: 0x2000_7FE0,
             boot_window_ms: 1500,
+            // Default preserves the historical I3C-only target behaviour.
+            host_protocol: "i3c".to_string(),
             host_peripheral: "I3C2".to_string(),
             host_scl: ('B', 3),
             host_sda: ('B', 4),
@@ -297,7 +307,9 @@ impl Default for ParsedBoardToml {
 
 fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
     let mut cfg = ParsedBoardToml::default();
-    cfg.status_led = extract_status_led_from_toml(toml_text);
+    if let Some(led) = extract_status_led_from_toml(toml_text) {
+        cfg.status_led = Some(led);
+    }
     cfg.bl_port_count = count_bootloader_ports_from_toml(toml_text);
 
     let mut section = String::new();
@@ -312,11 +324,13 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
         }
         if line.starts_with('[') && !line.starts_with("[[") {
             if let Some(end) = line.find(']') {
-                section = line[1..end].trim().to_string();
+                // Accept both `[communication host]` and `[communication.host]`.
+                section = line[1..end].trim().replace(' ', ".");
             }
             continue;
         }
-        let Some((k_raw, v_raw)) = line.split_once('=') else {
+        // bareboot.cfg uses INI-style `key: value`; accept TOML `key = value` too.
+        let Some((k_raw, v_raw)) = line.split_once('=').or_else(|| line.split_once(':')) else {
             continue;
         };
         let key = k_raw.trim();
@@ -337,9 +351,11 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
             "bootloader" => match key {
                 "mailbox_address" => if let Some(v) = parse_num_u32(v_raw) { cfg.mailbox_addr = v; },
                 "boot_window_ms" => if let Some(v) = parse_num_u32(v_raw) { cfg.boot_window_ms = v; },
+                "status_led" => cfg.status_led = if v_raw.eq_ignore_ascii_case("none") { None } else { strip_toml_str(v_raw).or_else(|| Some(v_raw.to_string())) },
                 _ => {}
             },
             "communication.host" => match key {
+                "protocol" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_protocol = s.to_ascii_lowercase(); },
                 "peripheral" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_peripheral = s.to_ascii_uppercase(); },
                 "scl_pin" | "tx_pin" | "tx_scl_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_scl = s; },
                 "sda_pin" | "rx_pin" | "rx_sda_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_sda = s; },
@@ -349,6 +365,13 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
             s if s.starts_with("communication.") => {
                 let port_name = s.trim_start_matches("communication.").to_ascii_lowercase();
                 if port_name.starts_with("i3c") || port_name.starts_with("i2c") {
+                    // Section names such as `[communication.i2c0]` imply the protocol
+                    // unless an explicit `protocol =` key overrides it below.
+                    if port_name.starts_with("i2c") {
+                        cfg.host_protocol = "i2c".to_string();
+                    } else {
+                        cfg.host_protocol = "i3c".to_string();
+                    }
                     if let Some(last_non_digit) = port_name.rfind(|c: char| !c.is_ascii_digit()) {
                         let (prefix, suffix) = port_name.split_at(last_non_digit + 1);
                         if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
@@ -356,6 +379,7 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
                         }
                     }
                     match key {
+                        "protocol" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_protocol = s.to_ascii_lowercase(); },
                         "peripheral" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_peripheral = s.to_ascii_uppercase(); },
                         "scl_pin" | "tx_pin" | "tx_scl_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_scl = s; },
                         "sda_pin" | "rx_pin" | "rx_sda_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_sda = s; },
@@ -405,6 +429,25 @@ fn main() {
     } else {
         (ParsedBoardToml::default(), Vec::new())
     };
+
+    // Compile-time host transport selection. `protocol` comes from
+    // `[communication.*]`; `peripheral` selects I2C1/I2C2/I3C1/I3C2.
+    let protocol = parsed.host_protocol.as_str();
+    let peripheral = parsed.host_peripheral.as_str();
+    let peripheral_is_i2c = peripheral.starts_with("I2C");
+    if (protocol == "i2c") != peripheral_is_i2c {
+        panic!(
+            "host protocol '{protocol}' conflicts with peripheral '{peripheral}' (expected {} peripheral)",
+            if protocol == "i2c" { "I2C" } else { "I3C" }
+        );
+    }
+    match protocol {
+        "i2c" => println!("cargo:rustc-cfg=host_i2c"),
+        "i3c" => println!("cargo:rustc-cfg=host_i3c"),
+        other => panic!("unsupported host protocol '{other}' (expected 'i2c' or 'i3c')"),
+    }
+    println!("cargo:rustc-check-cfg=cfg(host_i2c)");
+    println!("cargo:rustc-check-cfg=cfg(host_i3c)");
 
     let mut safe_pins = toml_safe_pins;
     if let Ok(raw) = env::var("BAREBOOT_SAFE_PINS") {
@@ -457,10 +500,16 @@ fn main() {
     let commit_size = parsed.page_size;
     let page_size = parsed.page_size;
 
-    let (i3c_base, rcc_rstr_off, rcc_enr_off, rcc_bit, host_af): (u32, u32, u32, u32, u8) =
+    // STM32H503 address map (verified against stm32-metapac + RCC h50 fieldsets):
+    //   I2C1 @ APB1L 0x4000_5400, APB1LRSTR/APB1LENR bit 21, AF4 on PB6/PB7.
+    //   I2C2 @ APB1L 0x4000_5800, APB1LRSTR/APB1LENR bit 22, AF8 on PB3/PB4.
+    //   I3C1 @ APB1L 0x4000_5C00, bit 23 (AF4); I3C2 @ APB3 0x4400_3000, bit 9 (AF3).
+    let (host_af, i2c_base, i2c_rstr_off, i2c_enr_off, i2c_bit, i3c_base, i3c_rstr_off, i3c_enr_off, i3c_bit) =
         match parsed.host_peripheral.as_str() {
-            "I3C1" => (0x4000_5C00, 0x074, 0x09C, 23, 4), // APB1L
-            _ => (0x4400_3000, 0x080, 0x0A8, 9, 3),       // I3C2 APB3
+            "I3C1" => (4, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
+            "I2C1" => (4, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
+            "I2C2" => (8, 0x4000_5800, 0x074, 0x09C, 22, 0x4000_5C00, 0x074, 0x09C, 23),
+            _ => (3, 0x4000_5400, 0x074, 0x09C, 21, 0x4400_3000, 0x080, 0x0A8, 9), // I3C2
         };
 
     let board_cfg_rs = format!(
@@ -474,10 +523,15 @@ fn main() {
          pub const MAILBOX_ADDR: u32 = 0x{:08X};\n\
          pub const BOOT_WINDOW_MS: u32 = {};\n\
          pub const HOST_STATIC_ADDR: u8 = 0x{:02X};\n\
+         pub const HOST_PROTOCOL: &str = \"{protocol}\";\n\
+         pub const I2C_BASE: u32 = 0x{i2c_base:08X};\n\
+         pub const RCC_I2C_RSTR_OFFSET: u32 = 0x{i2c_rstr_off:03X};\n\
+         pub const RCC_I2C_ENR_OFFSET: u32 = 0x{i2c_enr_off:03X};\n\
+         pub const RCC_I2C_BIT: u32 = {i2c_bit};\n\
          pub const I3C_BASE: u32 = 0x{i3c_base:08X};\n\
-         pub const RCC_I3C_RSTR_OFFSET: u32 = 0x{rcc_rstr_off:03X};\n\
-         pub const RCC_I3C_ENR_OFFSET: u32 = 0x{rcc_enr_off:03X};\n\
-         pub const RCC_I3C_BIT: u32 = {rcc_bit};\n\
+         pub const RCC_I3C_RSTR_OFFSET: u32 = 0x{i3c_rstr_off:03X};\n\
+         pub const RCC_I3C_ENR_OFFSET: u32 = 0x{i3c_enr_off:03X};\n\
+         pub const RCC_I3C_BIT: u32 = {i3c_bit};\n\
          pub const HOST_SCL_PORT: char = '{}';\n\
          pub const HOST_SCL_PIN: u8 = {};\n\
          pub const HOST_SDA_PORT: char = '{}';\n\

@@ -110,6 +110,7 @@ pub struct PagedWriter<F, const PAGE: usize> {
     written_len: u32,
     running_crc32: u32,
     update_started: bool,
+    existing_app_valid: bool,
     completed: bool,
     watchdog_hook: Option<fn()>,
 }
@@ -128,9 +129,15 @@ impl<F: FlashTarget, const PAGE: usize> PagedWriter<F, PAGE> {
             written_len: 0,
             running_crc32: 0xFFFF_FFFF,
             update_started: false,
+            existing_app_valid: false,
             completed: false,
             watchdog_hook: None,
         }
+    }
+
+    /// Record whether an intact pre-existing application is present in flash.
+    pub fn set_existing_app_valid(&mut self, valid: bool) {
+        self.existing_app_valid = valid;
     }
 
     pub fn set_watchdog_hook(&mut self, hook: fn()) {
@@ -206,6 +213,7 @@ impl<F: FlashTarget, const PAGE: usize> PagedWriter<F, PAGE> {
         if !self.update_started {
             self.flash.on_update_start()?;
             self.update_started = true;
+            self.existing_app_valid = false;
             self.running_crc32 = 0xFFFF_FFFF;
             self.written_len = 0;
         }
@@ -248,6 +256,9 @@ impl<F: FlashTarget, const PAGE: usize> PagedWriter<F, PAGE> {
     /// Finalize commit state on `CMD_COMPLETE` with exact written length and CRC32.
     pub fn commit_valid(&mut self) -> Result<(), CoreError> {
         if self.written_len == 0 {
+            if self.existing_app_valid && !self.update_started {
+                return Ok(());
+            }
             return Err(CoreError::InvalidAddress);
         }
         self.feed_watchdog();
@@ -548,5 +559,30 @@ mod tests {
         assert_eq!(verify_j.init(&mut view).unwrap(), CommitState::Valid);
         assert_eq!(verify_j.app_len(), 64);
         assert_eq!(verify_j.app_crc32(), crate::crc32(&flash.app[..64]));
+    }
+
+    #[test]
+    fn commit_valid_zero_blocks_succeeds_only_when_existing_app_valid() {
+        let cfg = BootConfig {
+            protocol_version: 0x100,
+            app_base: 0x1000,
+            app_end: 0x1080,
+            block_size: 32,
+            mcu_type: b"test",
+            software_version: b"1.0",
+            uid: [0; 12],
+        };
+
+        let mut writer = PagedWriter::<_, 64>::new(MockFlash::new(), cfg);
+        assert_eq!(writer.commit_valid(), Err(CoreError::InvalidAddress));
+
+        writer.set_existing_app_valid(true);
+        assert_eq!(writer.commit_valid(), Ok(()));
+
+        // Once a write starts, existing_app_valid is invalidated even across reset_session().
+        writer.write_block(0x1000, &[0x11u8; 32]).unwrap();
+        writer.reset_session();
+        assert_eq!(writer.written_len(), 0);
+        assert_eq!(writer.commit_valid(), Err(CoreError::InvalidAddress));
     }
 }

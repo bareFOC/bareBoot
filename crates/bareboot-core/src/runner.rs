@@ -5,6 +5,40 @@ use crate::writer::{PagedWriter, WatchdogFeed};
 use crate::{crc32_update, BootConfig, BootLoopGuard, CoreError, FlashTarget};
 use bareboot_protocol::responses;
 
+/// Publish the BareBoot -> BareFOC static-address handoff in the cross-reset
+/// `SoftResetMailbox` (`0x2000_7FE0`) just before `RunnerAction::JumpToApp`.
+///
+/// `REQUEST_APP` is deliberately used instead of `REQUEST_BOOTLOADER`:
+/// `barefoc-stm32::bootloader::read_soft_reset_mailbox` accepts it as a Tier 1
+/// address source, while `BareBoot::read_mailbox_request` only treats
+/// `REQUEST_BOOTLOADER` as a recovery request, so the handoff never traps the
+/// next reset back in the bootloader. The CRC32 is computed by
+/// `bareboot-protocol` and is byte-compatible with BareFOC's mailbox layout.
+///
+/// References upstream: `bareBoot/docs/handsfree-app-updates.md` (mailbox
+/// contract), `bareBoot/crates/bareboot-protocol/src/lib.rs` (`SoftResetMailbox`).
+pub fn write_app_handoff_mailbox(node_addr: u8, bus_type: u8) {
+    if !(0x08..=0x77).contains(&node_addr) {
+        return;
+    }
+    let mb = bareboot_protocol::SoftResetMailbox::new(
+        bareboot_protocol::REQUEST_APP,
+        node_addr,
+        bus_type,
+    );
+    // SAFETY: `SoftResetMailbox::ADDRESS` (0x2000_7FE0) is the 32-byte
+    // uninitialized-SRAM slot reserved for the cross-reset mailbox on
+    // STM32H503; the 32-byte volatile write is naturally aligned there and
+    // cannot alias the stack (`0x2000_7FD0` guard / stack top is separate).
+    unsafe {
+        core::ptr::write_volatile(
+            bareboot_protocol::SoftResetMailbox::ADDRESS as *mut bareboot_protocol::SoftResetMailbox,
+            mb,
+        );
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// No-op watchdog for targets or tests without a hardware watchdog.
 pub struct NoopWatchdog;
 
@@ -298,7 +332,8 @@ impl<
             commit_flash,
             journal,
         };
-        let writer = PagedWriter::new(target, config);
+        let mut writer = PagedWriter::new(target, config);
+        writer.set_existing_app_valid(app_integrity_ok);
 
         let mut runner = Self {
             writer,
@@ -385,7 +420,10 @@ impl<
 
             if let Some(limit) = self.idle_timeout_ms {
                 if self.app_integrity_ok && !self.boot_loop_trapped && self.idle_ms >= limit {
-                    return RunnerAction::SystemReset;
+                    if let Some(addr) = self.boot_loop_guard_addr {
+                        BootLoopGuard::clear(addr);
+                    }
+                    return RunnerAction::JumpToApp(self.config.app_base);
                 }
             }
 
@@ -415,60 +453,71 @@ impl<
                 self.sync_led();
             }
             PollEvent::Frame(rx_len) => {
-                self.idle_ms = 0;
                 let cmd = match bareboot_protocol::scan(&self.rx_buf[..rx_len]) {
                     bareboot_protocol::FrameParse::Complete { command, .. } => Some(command),
                     _ => None,
                 };
-                if matches!(
-                    cmd,
-                    Some(
+                if let Some(cmd_byte) = cmd {
+                    self.idle_ms = 0;
+                    if matches!(
+                        cmd_byte,
                         bareboot_protocol::commands::RX_BLOCK
                             | bareboot_protocol::commands::RX_EOF
                             | bareboot_protocol::commands::COMPLETE
-                    )
-                ) {
-                    self.flash_activity_ms = 150;
-                    self.flash_error = false;
-                } else if matches!(cmd, Some(bareboot_protocol::commands::CONNECT)) {
-                    self.flash_error = false;
-                }
-                let resp_len = match dispatch_one(
-                    &mut self.writer,
-                    &self.rx_buf[..rx_len],
-                    &mut self.tx_buf,
-                ) {
-                    Ok(len) => {
-                        if len > 0 {
-                            if let bareboot_protocol::FrameParse::Complete { command, .. } =
-                                bareboot_protocol::scan(&self.tx_buf[..len])
-                            {
-                                if command == responses::COMMAND_ERROR || command == responses::NACK
+                    ) {
+                        self.flash_activity_ms = 150;
+                        self.flash_error = false;
+                    } else if cmd_byte == bareboot_protocol::commands::CONNECT {
+                        self.flash_error = false;
+                    }
+                    let resp_len = match dispatch_one(
+                        &mut self.writer,
+                        &self.rx_buf[..rx_len],
+                        &mut self.tx_buf,
+                    ) {
+                        Ok(len) => {
+                            if len > 0 {
+                                if let bareboot_protocol::FrameParse::Complete { command, .. } =
+                                    bareboot_protocol::scan(&self.tx_buf[..len])
                                 {
-                                    self.flash_error = true;
+                                    if command == responses::COMMAND_ERROR
+                                        || command == responses::NACK
+                                    {
+                                        self.flash_error = true;
+                                    }
                                 }
                             }
+                            len
                         }
-                        len
-                    }
-                    Err(_) => {
-                        self.flash_error = true;
-                        bareboot_protocol::encode_frame(responses::NACK, &[], &mut self.tx_buf)
+                        Err(_) => {
+                            self.flash_error = true;
+                            bareboot_protocol::encode_frame(
+                                responses::NACK,
+                                &[],
+                                &mut self.tx_buf,
+                            )
                             .unwrap_or(0)
+                        }
+                    };
+                    if resp_len > 0 {
+                        self.boot_window_active = false;
+                        if cmd_byte == bareboot_protocol::commands::RX_BLOCK
+                            && self.writer.written_len() > 0
+                        {
+                            self.app_integrity_ok = false;
+                        }
+                        let _ = self.transport.send_tx(&self.tx_buf[..resp_len]);
                     }
-                };
-                if resp_len > 0 {
-                    self.boot_window_active = false;
-                    let _ = self.transport.send_tx(&self.tx_buf[..resp_len]);
-                }
-                self.sync_led();
-                if self.writer.is_completed() && self.transport.tx_idle() {
-                    if let Some(addr) = self.boot_loop_guard_addr {
-                        BootLoopGuard::clear(addr);
-                    }
-                    return RunnerAction::JumpToApp(self.config.app_base);
+                    self.sync_led();
                 }
             }
+        }
+
+        if self.writer.is_completed() && self.transport.tx_idle() {
+            if let Some(addr) = self.boot_loop_guard_addr {
+                BootLoopGuard::clear(addr);
+            }
+            return RunnerAction::JumpToApp(self.config.app_base);
         }
 
         RunnerAction::Continue
@@ -908,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_timeout_triggers_system_reset() {
+    fn idle_timeout_triggers_jump_to_app() {
         let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
         let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
         seed_valid_app(&mut app_flash, &mut commit_flash);
@@ -936,7 +985,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(runner.step(), RunnerAction::Continue);
         }
-        assert_eq!(runner.step(), RunnerAction::SystemReset);
+        assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE));
     }
 
     #[test]
@@ -1017,5 +1066,143 @@ mod tests {
             assert_eq!(runner.step(), RunnerAction::Continue);
         }
         assert_eq!(runner.status(), BootStatus::BootLoopError);
+    }
+
+    #[test]
+    fn non_bareboot_app_polling_does_not_starve_boot_window_or_idle_timeout() {
+        let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+        seed_valid_app(&mut app_flash, &mut commit_flash);
+
+        let mut transport = MockTransport::new();
+        for _ in 0..4 {
+            transport.push_rx(&[0x10]); // 1-byte register pointer write
+            transport.push_rx(&[0x10, 0x00, 0x01, 0x02]); // 4-byte app register write
+        }
+
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 10 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: None,
+            mailbox_addr: None,
+            boot_window_ms: 5,
+            idle_timeout_ms: Some(10),
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        for _ in 0..4 {
+            assert_eq!(runner.step(), RunnerAction::Continue);
+            assert!(runner.is_boot_window_active());
+            assert_eq!(runner.status(), BootStatus::BootWindow);
+            assert_eq!(runner.transport().tx_count, 0);
+        }
+        assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE));
+
+        // Parked via mailbox with idle_timeout_ms: non-BareBoot frames must not reset idle_ms
+        let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+        seed_valid_app(&mut app_flash, &mut commit_flash);
+        let mut mailbox = [0u32; 4];
+        mailbox[0] = (REQUEST_BOOTLOADER & 0xFFFF_FFFF) as u32;
+        mailbox[1] = (REQUEST_BOOTLOADER >> 32) as u32;
+        let mut transport = MockTransport::new();
+        for _ in 0..4 {
+            transport.push_rx(&[0x10]);
+        }
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 10 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: Some(mailbox.as_mut_ptr() as usize),
+            mailbox_addr: None,
+            boot_window_ms: 2,
+            idle_timeout_ms: Some(4),
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        assert!(!runner.is_boot_window_active());
+        for _ in 0..3 {
+            assert_eq!(runner.step(), RunnerAction::Continue);
+        }
+        assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE));
+    }
+
+    #[test]
+    fn connect_then_complete_zero_blocks_jumps_to_valid_app() {
+        let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+        seed_valid_app(&mut app_flash, &mut commit_flash);
+
+        let mut transport = MockTransport::new();
+        let mut fbuf = [0u8; 64];
+        let l1 = encode_frame(commands::CONNECT, &[], &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l1]);
+        let l2 = encode_frame(commands::COMPLETE, &[], &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l2]);
+
+        let mut mailbox = [0u32; 4];
+        mailbox[0] = (REQUEST_BOOTLOADER & 0xFFFF_FFFF) as u32;
+        mailbox[1] = (REQUEST_BOOTLOADER >> 32) as u32;
+
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 0 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: Some(mailbox.as_mut_ptr() as usize),
+            mailbox_addr: None,
+            boot_window_ms: 1500,
+            idle_timeout_ms: None,
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        assert!(runner.is_app_integrity_ok());
+        assert_eq!(runner.step(), RunnerAction::Continue); // CONNECT
+        assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE)); // COMPLETE with 0 blocks
+        assert_eq!(runner.transport().tx_count, 2);
+    }
+
+    #[test]
+    fn connect_then_complete_zero_blocks_rejects_blank_app() {
+        let app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+
+        let mut transport = MockTransport::new();
+        let mut fbuf = [0u8; 64];
+        let l1 = encode_frame(commands::CONNECT, &[], &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l1]);
+        let l2 = encode_frame(commands::COMPLETE, &[], &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l2]);
+
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 0 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: None,
+            mailbox_addr: None,
+            boot_window_ms: 1500,
+            idle_timeout_ms: None,
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        assert!(!runner.is_app_integrity_ok());
+        assert_eq!(runner.step(), RunnerAction::Continue); // CONNECT
+        assert_eq!(runner.step(), RunnerAction::Continue); // COMPLETE rejected
+        assert_eq!(runner.status(), BootStatus::Flashing);
+        assert_eq!(runner.transport().tx_count, 2);
+        let resp = bareboot_protocol::scan(
+            &runner.transport().tx_frames[1][..runner.transport().tx_lens[1]],
+        );
+        assert!(matches!(
+            resp,
+            bareboot_protocol::FrameParse::Complete {
+                command: bareboot_protocol::responses::COMMAND_ERROR,
+                ..
+            }
+        ));
     }
 }

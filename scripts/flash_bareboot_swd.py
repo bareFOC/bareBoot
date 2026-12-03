@@ -4,6 +4,9 @@ flash_bareboot_swd.py
 
 Flashes BareBoot (artifacts/bareboot-stm32h503-i3c-i2c.bin) into STM32H503 Sector 0
 via native CMSIS-DAP over SWD (/dev/hidraw5) using an in-RAM execution stub.
+
+Use --addr 0xNN to patch the magic-tagged `BBADDR01` flash slot in the .bin
+before programming, so one compiled image can provision every joint address.
 """
 
 import argparse
@@ -20,6 +23,10 @@ DEFAULT_BAREBOOT_BIN = "/home/sun/Filelink/Firmwares/bareBoot/artifacts/bareboot
 parser = argparse.ArgumentParser(description="Flash BareBoot into STM32H503 Sector 0 via AgentLA SWD.")
 parser.add_argument("--bin", dest="bin_path", default=DEFAULT_BAREBOOT_BIN, help="Path to BareBoot .bin image")
 parser.add_argument("--probe", dest="probe_path", default=DEFAULT_PROBE_PATH, help="CMSIS-DAP hidraw device path")
+parser.add_argument(
+    "--addr", dest="static_addr", default=None,
+    help="7-bit static I2C address (0x08..0x77) to patch into the BBADDR01 flash slot",
+)
 args = parser.parse_args()
 
 PROBE_PATH = args.probe_path
@@ -31,6 +38,31 @@ if not BAREBOOT_BIN.exists():
 
 bareboot_data = BAREBOOT_BIN.read_bytes()
 print(f"[*] BareBoot image: {len(bareboot_data)} bytes")
+
+# Patch the per-board static address slot before any padding/flashing. The
+# linker keeps the 12-byte `BBADDR01` struct in flash; byte +8 is the addr.
+if args.static_addr is not None:
+    try:
+        static_addr = int(args.static_addr, 0)
+    except ValueError:
+        print(f"Error: invalid --addr value {args.static_addr!r}")
+        sys.exit(1)
+    if not 0x08 <= static_addr <= 0x77:
+        print(f"Error: --addr 0x{static_addr:02X} outside reserved 7-bit range 0x08..0x77")
+        sys.exit(1)
+    magic = b"BBADDR01"
+    slot = bareboot_data.find(magic)
+    if slot < 0:
+        print("Error: BBADDR01 slot not found in .bin (wrong BareBoot image?)")
+        sys.exit(1)
+    if slot + 12 > len(bareboot_data):
+        print("Error: truncated BBADDR01 slot in .bin")
+        sys.exit(1)
+    patched = bytearray(bareboot_data)
+    patched[slot + 8] = static_addr
+    patched[slot + 9 : slot + 12] = b"\x00\x00\x00"
+    bareboot_data = bytes(patched)
+    print(f"[*] Patched BBADDR01 slot at 0x{slot:06X} -> static address 0x{static_addr:02X}")
 
 # Pad to multiple of 16 bytes (quadword)
 if len(bareboot_data) % 16 != 0:
