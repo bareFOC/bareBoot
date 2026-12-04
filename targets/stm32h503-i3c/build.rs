@@ -242,6 +242,7 @@ struct ParsedBoardToml {
     host_peripheral: String,
     host_scl: (char, u8),
     host_sda: (char, u8),
+    host_bitrate: u32,
     host_static_addr: u8,
     universal_led: Option<String>,
     power_led: Option<String>,
@@ -268,6 +269,7 @@ impl Default for ParsedBoardToml {
             host_peripheral: "I3C2".to_string(),
             host_scl: ('B', 3),
             host_sda: ('B', 4),
+            host_bitrate: 250_000,
             host_static_addr: 0x40,
             universal_led: Some("!PA1".to_string()),
             power_led: None,
@@ -342,11 +344,12 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
                 "boot_window_ms" => if let Some(v) = parse_num_u32(v_raw) { cfg.boot_window_ms = v; },
                 _ => {}
             },
-            "communication.host" => match key {
+            s if s.starts_with("communication.") => match key {
                 "protocol" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_protocol = s.to_ascii_lowercase(); },
                 "peripheral" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_peripheral = s.to_ascii_uppercase(); },
                 "scl_pin" | "tx_pin" | "tx_scl_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_scl = s; },
                 "sda_pin" | "rx_pin" | "rx_sda_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_sda = s; },
+                "bitrate" => if let Some(v) = parse_num_u32(v_raw) { cfg.host_bitrate = v; },
                 "address" => if let Some(v) = parse_num_u32(v_raw) { cfg.host_static_addr = v as u8; },
                 _ => {}
             },
@@ -419,23 +422,35 @@ fn main() {
     };
 
     // Compile-time host transport selection. `protocol` comes from
-    // `[communication.*]`; `peripheral` selects I2C1/I2C2/I3C1/I3C2.
+    // `[communication.*]`; `peripheral` selects I2C1/I2C2/I3C1/I3C2/USART1.
     let protocol = parsed.host_protocol.as_str();
-    let peripheral = parsed.host_peripheral.as_str();
-    let peripheral_is_i2c = peripheral.starts_with("I2C");
-    if (protocol == "i2c") != peripheral_is_i2c {
-        panic!(
-            "host protocol '{protocol}' conflicts with peripheral '{peripheral}' (expected {} peripheral)",
-            if protocol == "i2c" { "I2C" } else { "I3C" }
-        );
+    let peripheral = if protocol == "uart" && parsed.host_peripheral == "I3C2" {
+        "USART1"
+    } else {
+        parsed.host_peripheral.as_str()
+    };
+    if protocol == "uart" {
+        if !peripheral.starts_with("USART") {
+            panic!("host protocol 'uart' conflicts with peripheral '{peripheral}' (expected USART peripheral)");
+        }
+    } else {
+        let peripheral_is_i2c = peripheral.starts_with("I2C");
+        if (protocol == "i2c") != peripheral_is_i2c {
+            panic!(
+                "host protocol '{protocol}' conflicts with peripheral '{peripheral}' (expected {} peripheral)",
+                if protocol == "i2c" { "I2C" } else { "I3C" }
+            );
+        }
     }
     match protocol {
         "i2c" => println!("cargo:rustc-cfg=host_i2c"),
         "i3c" => println!("cargo:rustc-cfg=host_i3c"),
-        other => panic!("unsupported host protocol '{other}' (expected 'i2c' or 'i3c')"),
+        "uart" => println!("cargo:rustc-cfg=host_uart"),
+        other => panic!("unsupported host protocol '{other}' (expected 'i2c', 'i3c', or 'uart')"),
     }
     println!("cargo:rustc-check-cfg=cfg(host_i2c)");
     println!("cargo:rustc-check-cfg=cfg(host_i3c)");
+    println!("cargo:rustc-check-cfg=cfg(host_uart)");
 
     let mut safe_pins = toml_safe_pins;
     if let Ok(raw) = env::var("BAREBOOT_SAFE_PINS") {
@@ -493,13 +508,15 @@ fn main() {
     //   I2C2 @ APB1L 0x4000_5800, APB1LRSTR/APB1LENR bit 22, AF8 on PB3/PB4.
     //   I3C1 @ APB1L 0x4000_5C00, bit 23 (AF4); I3C2 @ APB3 0x4400_3000, bit 9 (AF3).
     let (host_af, i2c_base, i2c_rstr_off, i2c_enr_off, i2c_bit, i3c_base, i3c_rstr_off, i3c_enr_off, i3c_bit) =
-        match parsed.host_peripheral.as_str() {
+        match peripheral {
+            "USART1" => (7, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
             "I3C1" => (4, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
             "I2C1" => (4, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
             "I2C2" => (8, 0x4000_5800, 0x074, 0x09C, 22, 0x4000_5C00, 0x074, 0x09C, 23),
             _ => (3, 0x4000_5400, 0x074, 0x09C, 21, 0x4400_3000, 0x080, 0x0A8, 9), // I3C2
         };
 
+    let host_bitrate = parsed.host_bitrate;
     let board_cfg_rs = format!(
         "pub const APP_BASE: u32 = 0x{app_base:08X};\n\
          pub const APP_END: u32 = 0x{app_end:08X};\n\
@@ -511,6 +528,7 @@ fn main() {
          pub const MAILBOX_ADDR: u32 = 0x{:08X};\n\
          pub const BOOT_WINDOW_MS: u32 = {};\n\
          pub const HOST_STATIC_ADDR: u8 = 0x{:02X};\n\
+         pub const HOST_BITRATE: u32 = {host_bitrate};\n\
          pub const HOST_PROTOCOL: &str = \"{protocol}\";\n\
          pub const I2C_BASE: u32 = 0x{i2c_base:08X};\n\
          pub const RCC_I2C_RSTR_OFFSET: u32 = 0x{i2c_rstr_off:03X};\n\

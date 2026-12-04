@@ -12,7 +12,7 @@ use bareboot_protocol::ccc;
 #[cfg(host_i2c)]
 use bareboot_protocol::I2C_CMD_ENTER_BOOTLOADER;
 use bareboot_protocol::{SoftResetMailbox, REQUEST_BOOTLOADER};
-#[cfg(host_i2c)]
+#[cfg(any(host_i2c, host_uart))]
 use bareboot_core::runner::write_app_handoff_mailbox;
 use core::ptr::{read_volatile, write_volatile};
 use cortex_m_rt::entry;
@@ -79,6 +79,8 @@ const BLOCK_SIZE: usize = 64;
 const SOFTWARE_VERSION: &[u8] = b"bareboot-i3c-0.2";
 #[cfg(host_i2c)]
 const SOFTWARE_VERSION: &[u8] = b"bareboot-i2c-0.3";
+#[cfg(host_uart)]
+const SOFTWARE_VERSION: &[u8] = b"bareboot-uart-0.1";
 
 // RCC (Non-Secure)
 const RCC_BASE: u32 = 0x4402_0C00;
@@ -103,6 +105,10 @@ const HOST_RCC_MASK: u32 = 1 << RCC_I2C_BIT;
 const HOST_RCC_ENR: *mut u32 = RCC_I3C_ENR;
 #[cfg(host_i3c)]
 const HOST_RCC_MASK: u32 = I3C_RCC_MASK;
+#[cfg(host_uart)]
+const HOST_RCC_ENR: *mut u32 = (RCC_BASE + 0x0A4) as *mut u32; // RCC_APB2ENR
+#[cfg(host_uart)]
+const HOST_RCC_MASK: u32 = 1 << 14; // USART1EN
 const RSR_RMVF: u32 = 1 << 23;
 const RSR_SFTRSTF: u32 = 1 << 28;
 const RSR_IWDGRSTF: u32 = 1 << 29;
@@ -986,6 +992,167 @@ impl BusTransport for I2cTargetTransport {
     }
 }
 
+#[cfg(host_uart)]
+const USART1_BASE: u32 = 0x4001_3800;
+#[cfg(host_uart)]
+const USART_CR1: *mut u32 = USART1_BASE as *mut u32;
+#[cfg(host_uart)]
+const USART_CR2: *mut u32 = (USART1_BASE + 0x04) as *mut u32;
+#[cfg(host_uart)]
+const USART_BRR: *mut u32 = (USART1_BASE + 0x0C) as *mut u32;
+#[cfg(host_uart)]
+const USART_ISR: *const u32 = (USART1_BASE + 0x1C) as *const u32;
+#[cfg(host_uart)]
+const USART_ICR: *mut u32 = (USART1_BASE + 0x20) as *mut u32;
+#[cfg(host_uart)]
+const USART_RDR: *const u32 = (USART1_BASE + 0x24) as *const u32;
+#[cfg(host_uart)]
+const USART_TDR: *mut u32 = (USART1_BASE + 0x28) as *mut u32;
+
+#[cfg(host_uart)]
+struct UartTransport {
+    rx_buf: [u8; 256],
+    rx_len: usize,
+    comm_pulse_ms: u16,
+    iwdg_active: bool,
+}
+
+#[cfg(host_uart)]
+impl UartTransport {
+    fn new(iwdg_active: bool) -> Self {
+        // SAFETY: RCC/GPIOB/USART1 are mapped; `HOST_SCL` is TX (`PB6`), `HOST_SDA` is RX (`PB7`), `HOST_AF` = 7.
+        unsafe {
+            configure_af_pin(HOST_SCL_PORT, HOST_SCL_PIN, HOST_AF);
+            configure_af_pin(HOST_SDA_PORT, HOST_SDA_PIN, HOST_AF);
+            write_volatile(USART_CR1, 0);
+            write_volatile(USART_CR2, 0);
+            let brr = (SYSCLK_HZ / HOST_BITRATE.max(1)).max(16);
+            write_volatile(USART_BRR, brr);
+            write_volatile(USART_ICR, 0xFFFF_FFFF);
+            write_volatile(USART_CR1, (1 << 0) | (1 << 2) | (1 << 3)); // UE | RE | TE
+        }
+        Self {
+            rx_buf: [0; 256],
+            rx_len: 0,
+            comm_pulse_ms: 0,
+            iwdg_active,
+        }
+    }
+}
+
+#[cfg(host_uart)]
+impl BusTransport for UartTransport {
+    fn has_activity(&mut self) -> bool {
+        false
+    }
+
+    fn on_tick_1ms(&mut self) {
+        if self.comm_pulse_ms > 0 {
+            self.comm_pulse_ms -= 1;
+            if self.comm_pulse_ms == 0 {
+                comm_led_set(false);
+            }
+        }
+    }
+
+    fn poll_rx(&mut self, buf: &mut [u8]) -> PollEvent {
+        // SAFETY: USART1 status/data registers are mapped.
+        unsafe {
+            let isr = read_volatile(USART_ISR);
+            let errs = isr & 0x0F; // PE | FE | NE | ORE
+            if errs != 0 {
+                write_volatile(USART_ICR, errs);
+            }
+            while (read_volatile(USART_ISR) & (1 << 5)) != 0 {
+                let b = (read_volatile(USART_RDR) & 0xFF) as u8;
+                if self.rx_len < self.rx_buf.len() {
+                    self.rx_buf[self.rx_len] = b;
+                    self.rx_len += 1;
+                } else {
+                    self.rx_len = 0;
+                    self.rx_buf[0] = b;
+                    self.rx_len = 1;
+                }
+                if self.iwdg_active {
+                    iwdg_feed();
+                }
+            }
+        }
+        if self.rx_len == 0 {
+            return PollEvent::None;
+        }
+        match bareboot_protocol::scan(&self.rx_buf[..self.rx_len]) {
+            bareboot_protocol::FrameParse::Complete { frame_len, .. } => {
+                let copy_len = frame_len.min(buf.len());
+                buf[..copy_len].copy_from_slice(&self.rx_buf[..copy_len]);
+                let rem = self.rx_len - frame_len;
+                for i in 0..rem {
+                    self.rx_buf[i] = self.rx_buf[frame_len + i];
+                }
+                self.rx_len = rem;
+                PollEvent::Frame(copy_len)
+            }
+            bareboot_protocol::FrameParse::Invalid { drop } => {
+                let drop_n = drop.min(self.rx_len);
+                let rem = self.rx_len - drop_n;
+                for i in 0..rem {
+                    self.rx_buf[i] = self.rx_buf[drop_n + i];
+                }
+                self.rx_len = rem;
+                PollEvent::None
+            }
+            bareboot_protocol::FrameParse::NeedMore => PollEvent::None,
+        }
+    }
+
+    fn send_tx(&mut self, frame: &[u8]) -> Result<(), CoreError> {
+        self.comm_pulse_ms = 50;
+        comm_led_set(true);
+        for &b in frame {
+            // SAFETY: USART1_ISR/TDR are mapped.
+            unsafe {
+                let mut spins = 0u32;
+                while (read_volatile(USART_ISR) & (1 << 7)) == 0 && spins < 200_000 {
+                    spins += 1;
+                }
+                write_volatile(USART_TDR, b as u32);
+            }
+            if self.iwdg_active {
+                iwdg_feed();
+            }
+        }
+        Ok(())
+    }
+
+    fn tx_idle(&self) -> bool {
+        // SAFETY: USART_ISR is read-only status.
+        unsafe { (read_volatile(USART_ISR) & (1 << 6)) != 0 }
+    }
+
+    fn wait_tx_drain(&mut self) {
+        let mut spins = 0u32;
+        // SAFETY: USART_ISR is read-only status.
+        while unsafe { (read_volatile(USART_ISR) & (1 << 6)) == 0 } && spins < 500_000 {
+            if self.iwdg_active {
+                iwdg_feed();
+            }
+            spins += 1;
+        }
+    }
+
+    fn prepare_for_jump(&mut self) {
+        self.wait_tx_drain();
+        all_leds_off();
+        write_app_handoff_mailbox(0, SoftResetMailbox::BUS_TYPE_UART);
+        // SAFETY: disable USART1 and release pins to analog before jumping to app.
+        unsafe {
+            write_volatile(USART_CR1, 0);
+            set_pin_analog(HOST_SCL_PORT, HOST_SCL_PIN);
+            set_pin_analog(HOST_SDA_PORT, HOST_SDA_PIN);
+        }
+    }
+}
+
 struct Stm32H5Platform {
     uid: [u8; 12],
     reset_reason: ResetReason,
@@ -994,6 +1161,8 @@ struct Stm32H5Platform {
     transport: I3c2Transport,
     #[cfg(host_i2c)]
     transport: I2cTargetTransport,
+    #[cfg(host_uart)]
+    transport: UartTransport,
     iwdg_active: bool,
     timer: SysTickTimer,
 }
@@ -1005,6 +1174,8 @@ impl BootPlatform for Stm32H5Platform {
     type Transport = I3c2Transport;
     #[cfg(host_i2c)]
     type Transport = I2cTargetTransport;
+    #[cfg(host_uart)]
+    type Transport = UartTransport;
     type Watchdog = IwdgWatchdog;
     type Timer = SysTickTimer;
     type Arch = CortexMArch;
@@ -1323,7 +1494,7 @@ fn main() -> ! {
     // Patched flash slot wins; then compile-time default; then UID fallback.
     let fallback_addr = provisioned_static_addr(&uid_words);
 
-    let (mailbox_req, node_addr) = read_mailbox_request(fallback_addr);
+    let (mailbox_req, _node_addr) = read_mailbox_request(fallback_addr);
 
     init_clocks_and_pins();
     if iwdg_rst {
@@ -1339,6 +1510,8 @@ fn main() -> ! {
         transport: I3c2Transport::new(node_addr, uid_mix, iwdg_rst),
         #[cfg(host_i2c)]
         transport: I2cTargetTransport::new(node_addr, iwdg_rst),
+        #[cfg(host_uart)]
+        transport: UartTransport::new(iwdg_rst),
         iwdg_active: iwdg_rst,
         timer: SysTickTimer::init(),
     };
