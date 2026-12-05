@@ -7,6 +7,22 @@ fn crc_matches_c_implementation() {
 }
 
 #[test]
+fn katapult_wire_compat_nack_and_command_error_bytes() {
+    // Exact bytes from ref/katapult/protocol.md (reference only, not vendored).
+    // NACK: <0x01><0x88><0xf1><0x00><0x68><0x95><0x99><0x03>
+    let mut buf = [0u8; 16];
+    let n = encode_frame(responses::NACK, &[], &mut buf).unwrap();
+    assert_eq!(&buf[..n], &[0x01, 0x88, 0xf1, 0x00, 0x68, 0x95, 0x99, 0x03]);
+    // COMMAND_ERROR: <0x01><0x88><0xf2><0x00><0x00><0xbf><0x99><0x03>
+    let n = encode_frame(responses::COMMAND_ERROR, &[], &mut buf).unwrap();
+    assert_eq!(&buf[..n], &[0x01, 0x88, 0xf2, 0x00, 0x00, 0xbf, 0x99, 0x03]);
+    // NOTE: protocol.md's BUSY (0xf3) example reuses 0xf2's CRC bytes (0x00 0xbf)
+    // verbatim — a doc copy-paste; the real CRC16-CCITT of [0xf3,0x00] is 0xa6d8,
+    // which bareboot computes correctly. Not asserted here to avoid encoding the
+    // doc's typo.
+}
+
+#[test]
 fn frame_roundtrip() {
     let payload = [0xde, 0xad, 0xbe, 0xef];
     let mut buf = [0u8; 64];
