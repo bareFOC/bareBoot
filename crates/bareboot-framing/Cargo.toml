@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 bareboot-protocol = { path = "../bareboot-protocol" }
+bareboot-core = { path = "../bareboot-core" }
 
 [profile.release]
 opt-level = "z"

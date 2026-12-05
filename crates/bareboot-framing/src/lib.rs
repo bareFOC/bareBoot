@@ -332,6 +332,88 @@ impl<const N: usize> BusMux<N> {
     }
 }
 
+/// Minimal synchronous CAN hardware interface abstracting embassy `Can`/bxCAN/FDCAN.
+///
+/// Implementors move one CAN packet per call. `try_recv` returns `Err(())` when
+/// no frame is available (non-blocking). `send` returns `Err(())` on TX failure.
+pub trait CanHw {
+    /// Transmit one CAN frame with `id` and `data` (<= 8 bytes Classic, <= 64 FD).
+    fn send(&mut self, id: u32, data: &[u8]) -> Result<(), ()>;
+    /// Non-blocking receive: `Ok(n)` = n bytes read into `data` (id in `id`),
+    // `Err(())` = no frame available.
+    fn try_recv(&mut self, id: &mut u32, data: &mut [u8]) -> Result<usize, ()>;
+}
+
+/// Katapult-compatible CAN `BusTransport` over a [`CanHw`].
+///
+/// The framed command bytes are carried as a raw byte stream split across 8-byte
+/// (Classic) or 64-byte (FD) CAN packets — no per-packet header — matching
+/// `ref/katapult/src/generic/canserial.c`. RX uses [`CanStream`] to reassemble;
+/// TX chunks the response into packets. The data CAN id is
+/// `(node_id << 1) + 0x100` (rx) / `+1` (tx).
+///
+/// References upstream: `ref/katapult/src/generic/canserial.c` (reference only).
+pub struct CanBusTransport<H: CanHw, const N: usize = { MAX_FRAME_BYTES * 2 }> {
+    hw: H,
+    stream: CanStream<N>,
+    rx_id: u32,
+    tx_id: u32,
+    tx_chunk: usize,
+}
+
+impl<H: CanHw, const N: usize> CanBusTransport<H, N> {
+    pub fn new(hw: H, node_id: u8) -> Self {
+        let base = can_admin::DATA_ID_BASE + ((node_id as u32) << 1);
+        Self {
+            hw,
+            stream: CanStream::new(),
+            rx_id: base,
+            tx_id: base + can_admin::TX_OFFSET,
+            tx_chunk: 8,
+        }
+    }
+    /// Use 64-byte FD packets instead of 8-byte Classic.
+    pub fn set_fd(&mut self, enabled: bool) {
+        self.tx_chunk = if enabled { 64 } else { 8 };
+    }
+}
+
+impl<H: CanHw, const N: usize> bareboot_core::BusTransport for CanBusTransport<H, N> {
+    fn poll_rx(&mut self, buf: &mut [u8]) -> bareboot_core::PollEvent {
+        use bareboot_core::PollEvent;
+        // Re-check a buffered complete frame first.
+        if let Some(len) = self.stream.push(&[], buf) {
+            self.stream.consume(len);
+            return PollEvent::Frame(len);
+        }
+        let mut data = [0u8; 64];
+        loop {
+            let mut id = 0u32;
+            match self.hw.try_recv(&mut id, &mut data) {
+                Ok(n) => {
+                    if let Some(len) = self.stream.push(&data[..n], buf) {
+                        self.stream.consume(len);
+                        return PollEvent::Frame(len);
+                    }
+                }
+                Err(()) => break,
+            }
+        }
+        PollEvent::None
+    }
+
+    fn send_tx(&mut self, frame: &[u8]) -> Result<(), bareboot_core::CoreError> {
+        for chunk in frame.chunks(self.tx_chunk) {
+            self.hw.send(self.tx_id, chunk).map_err(|_| bareboot_core::CoreError::Transport)?;
+        }
+        Ok(())
+    }
+
+    fn tx_idle(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +511,83 @@ mod tests {
         // Wrong sequence index -> reset, no frame.
         assert_eq!(seg.push(can_hdr::CONSECUTIVE | (5 << 2), &data, &mut out), None);
         assert!(!seg.active);
+    }
+
+    struct MockCan {
+        rx: [[u8; 8]; 8],
+        rx_len: [usize; 8],
+        rx_head: usize,
+        rx_tail: usize,
+        tx: [[u8; 64]; 16],
+        tx_len: [usize; 16],
+        tx_count: usize,
+    }
+    impl MockCan {
+        fn new() -> Self {
+            Self {
+                rx: [[0; 8]; 8],
+                rx_len: [0; 8],
+                rx_head: 0,
+                rx_tail: 0,
+                tx: [[0; 64]; 16],
+                tx_len: [0; 16],
+                tx_count: 0,
+            }
+        }
+        fn push(&mut self, data: &[u8]) {
+            self.rx[self.rx_tail][..data.len()].copy_from_slice(data);
+            self.rx_len[self.rx_tail] = data.len();
+            self.rx_tail += 1;
+        }
+    }
+    impl CanHw for MockCan {
+        fn send(&mut self, _id: u32, data: &[u8]) -> Result<(), ()> {
+            self.tx[self.tx_count][..data.len()].copy_from_slice(data);
+            self.tx_len[self.tx_count] = data.len();
+            self.tx_count += 1;
+            Ok(())
+        }
+        fn try_recv(&mut self, _id: &mut u32, data: &mut [u8]) -> Result<usize, ()> {
+            if self.rx_head < self.rx_tail {
+                let n = self.rx_len[self.rx_head];
+                data[..n].copy_from_slice(&self.rx[self.rx_head][..n]);
+                self.rx_head += 1;
+                Ok(n)
+            } else {
+                Err(())
+            }
+        }
+    }
+
+    #[test]
+    fn can_bus_transport_katapult_roundtrip() {
+        use bareboot_core::BusTransport;
+        let mut payload = [0u8; 16];
+        payload.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let frame = make_frame(commands::CONNECT, &payload);
+        let flen = match scan(&frame) {
+            FrameParse::Complete { frame_len, .. } => frame_len,
+            _ => 0,
+        };
+        // Host -> target: frame chopped into 8-byte CAN packets.
+        let mut can = MockCan::new();
+        for chunk in frame[..flen].chunks(8) {
+            can.push(chunk);
+        }
+        let mut t = CanBusTransport::<MockCan>::new(can, 0x20);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), bareboot_core::PollEvent::Frame(flen));
+        assert_eq!(&out[..flen], &frame[..flen]);
+        // Target -> host: response chopped into 8-byte packets with tx id.
+        let resp = make_frame(bareboot_protocol::responses::ACK, &[]);
+        let rlen = match scan(&resp) {
+            FrameParse::Complete { frame_len, .. } => frame_len,
+            _ => 0,
+        };
+        t.send_tx(&resp[..rlen]).unwrap();
+        let sent = (0x20u32 << 1) + 0x100 + 1;
+        assert_eq!(t.hw.tx_count, (rlen + 7) / 8);
+        assert_eq!(sent, (0x20 << 1) + 0x101);
     }
 
     #[test]

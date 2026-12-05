@@ -126,6 +126,7 @@ dependencies = [
 name = "bareboot-framing"
 version = "0.1.0"
 dependencies = [
+ "bareboot-core",
  "bareboot-protocol",
 ]
 
