@@ -1,0 +1,367 @@
+//! Pure, `#![no_std]`, zero-heap framing / segmentation / multiplexing
+//! primitives shared by BareBoot UART, CAN, and USB transports.
+//!
+//! These keep `bareboot-core`'s [`BusTransport`] boundary clean: a transport
+//! only has to move raw bytes (UART), 8/64-byte CAN packets, or USB packets, and
+//! a framer turns them into the complete `bareboot-protocol` frames that
+//! `BootRunner` expects.
+//!
+//! - [`StreamFramer`] — UART byte stream → complete frames (idle-timeout resync).
+//! - [`CanSegmenter`] — 8-byte Classic / 64-byte FD reassembly into 256-byte
+//!   frames (**stop-and-wait, no ISO-TP flow control**).
+//! - [`BusMux`] — round-robin boot-window polling with first-frame lock-in.
+//!
+//! References upstream: `bareBoot/crates/bareboot-core/src/hal.rs` (`BusTransport`),
+//! `bareBoot/crates/bareboot-protocol/src/lib.rs` (`scan`, `MAX_FRAME_BYTES`).
+
+#![no_std]
+
+use bareboot_protocol::{scan, FrameParse, MAX_FRAME_BYTES};
+
+/// A fixed-capacity byte buffer with a length, no heap.
+#[derive(Clone)]
+pub struct ByteBuf<const N: usize> {
+    data: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> ByteBuf<N> {
+    pub const fn new() -> Self {
+        Self { data: [0; N], len: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.data[..self.len]
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    /// Append `bytes`; returns false if they do not fit.
+    pub fn extend(&mut self, bytes: &[u8]) -> bool {
+        if self.len + bytes.len() > N {
+            return false;
+        }
+        self.data[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        true
+    }
+    /// Drop the first `n` bytes, shifting the remainder down.
+    pub fn drop_front(&mut self, n: usize) {
+        let n = n.min(self.len);
+        self.data.copy_within(n..self.len, 0);
+        self.len -= n;
+    }
+}
+
+/// UART byte-stream framer: accumulate bytes and extract complete
+/// `bareboot-protocol` frames, resynchronizing after an idle timeout.
+pub struct StreamFramer<const N: usize = { MAX_FRAME_BYTES * 2 }> {
+    buf: ByteBuf<N>,
+    idle_ms: u32,
+    idle_timeout_ms: u32,
+}
+
+impl<const N: usize> StreamFramer<N> {
+    pub const fn new(idle_timeout_ms: u32) -> Self {
+        Self {
+            buf: ByteBuf::new(),
+            idle_ms: 0,
+            idle_timeout_ms,
+        }
+    }
+
+    /// Feed one received byte. Returns `Some(frame_len)` when a complete frame
+    /// is available in `out` (copied from the internal buffer).
+    pub fn push(&mut self, byte: u8, out: &mut [u8]) -> Option<usize> {
+        self.idle_ms = 0;
+        if !self.buf.extend(&[byte]) {
+            // Overflow: drop the oldest byte and keep the newest.
+            self.buf.drop_front(1);
+            let _ = self.buf.extend(&[byte]);
+        }
+        self.try_extract(out)
+    }
+
+    /// Called every 1 ms of bus idle; drops a partial frame after the timeout.
+    pub fn on_tick_1ms(&mut self) {
+        self.idle_ms = self.idle_ms.saturating_add(1);
+        if self.idle_ms >= self.idle_timeout_ms && !self.buf.is_empty() {
+            self.buf.clear();
+        }
+    }
+
+    fn try_extract(&self, out: &mut [u8]) -> Option<usize> {
+        match scan(self.buf.as_slice()) {
+            FrameParse::Complete { frame_len, .. } => {
+                let n = frame_len.min(out.len());
+                out[..n].copy_from_slice(&self.buf.as_slice()[..n]);
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// Consume `frame_len` bytes after the caller processed a frame.
+    pub fn consume(&mut self, frame_len: usize) {
+        self.buf.drop_front(frame_len);
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// CAN segmentation header values (1-byte header at the start of each packet).
+pub mod can_hdr {
+    /// Single frame: the whole 256-byte block fits in one packet.
+    pub const SINGLE: u8 = 0x00;
+    /// First frame of a multi-packet block; low 6 bits = total packet count.
+    pub const FIRST: u8 = 0x01;
+    /// Consecutive frame; low 6 bits = 1-based sequence index.
+    pub const CONSECUTIVE: u8 = 0x02;
+}
+
+/// CAN segmenter: reassembles 8-byte Classic / 64-byte FD packets into a
+/// 256-byte BareBoot frame. **Stop-and-wait, no ISO-TP flow control** — the host
+/// sends one block and waits for the per-block ACK.
+pub struct CanSegmenter<const N: usize = { MAX_FRAME_BYTES }> {
+    buf: ByteBuf<N>,
+    expected: u8,
+    next_seq: u8,
+    active: bool,
+}
+
+impl<const N: usize> CanSegmenter<N> {
+    pub const fn new() -> Self {
+        Self {
+            buf: ByteBuf::new(),
+            expected: 0,
+            next_seq: 1,
+            active: false,
+        }
+    }
+
+    /// Feed one CAN packet (payload after the 1-byte header is in `data`).
+    /// Returns `Some(frame_len)` when a complete frame is ready.
+    pub fn push(&mut self, header: u8, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        let kind = header & 0x03;
+        let idx = (header >> 2) & 0x3F;
+        match kind {
+            can_hdr::SINGLE => {
+                self.buf.clear();
+                self.active = false;
+                let n = data.len().min(N);
+                let _ = self.buf.extend(&data[..n]);
+                let n = n.min(out.len());
+                out[..n].copy_from_slice(&data[..n]);
+                self.buf.clear();
+                Some(n)
+            }
+            can_hdr::FIRST => {
+                self.buf.clear();
+                self.expected = idx;
+                self.next_seq = 1;
+                self.active = true;
+                let _ = self.buf.extend(data);
+                None
+            }
+            can_hdr::CONSECUTIVE => {
+                if !self.active || idx != self.next_seq {
+                    // Out of order: drop the partial block (host retries).
+                    self.reset();
+                    return None;
+                }
+                if !self.buf.extend(data) {
+                    self.reset();
+                    return None;
+                }
+                self.next_seq = self.next_seq.wrapping_add(1);
+                if self.next_seq >= self.expected {
+                    self.active = false;
+                    let n = self.buf.len().min(out.len());
+                    out[..n].copy_from_slice(self.buf.as_slice());
+                    let len = n;
+                    self.buf.clear();
+                    return Some(len);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.expected = 0;
+        self.next_seq = 1;
+        self.active = false;
+    }
+}
+
+/// Result of polling a [`BusMux`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MuxEvent {
+    /// No transport produced a frame.
+    None,
+    /// Transport `idx` produced a frame of `len` bytes.
+    Frame { transport: usize, len: usize },
+}
+
+/// Round-robin boot-window multiplexer over up to `N` transports. The first
+/// transport to deliver a valid frame locks the session; subsequent polls route
+/// only to that transport so stray traffic on another bus cannot interrupt.
+pub struct BusMux<const N: usize> {
+    locked: Option<usize>,
+    rr: usize,
+}
+
+impl<const N: usize> BusMux<N> {
+    pub const fn new() -> Self {
+        Self { locked: None, rr: 0 }
+    }
+
+    pub fn lock(&mut self, transport: usize) {
+        self.locked = Some(transport);
+    }
+
+    pub fn locked(&self) -> Option<usize> {
+        self.locked
+    }
+
+    pub fn reset(&mut self) {
+        self.locked = None;
+        self.rr = 0;
+    }
+
+    /// Poll transports in round-robin order (or only the locked one). `poll`
+    /// is called with the transport index and a buffer; returns the frame length.
+    pub fn poll<F>(&mut self, mut poll: F) -> MuxEvent
+    where
+        F: FnMut(usize) -> Option<usize>,
+    {
+        if let Some(t) = self.locked {
+            return match poll(t) {
+                Some(len) => MuxEvent::Frame { transport: t, len },
+                None => MuxEvent::None,
+            };
+        }
+        for _ in 0..N {
+            let t = self.rr % N;
+            self.rr = self.rr.wrapping_add(1);
+            if let Some(len) = poll(t) {
+                self.locked = Some(t);
+                return MuxEvent::Frame { transport: t, len };
+            }
+        }
+        MuxEvent::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bareboot_protocol::{commands, encode_frame};
+
+    fn make_frame(cmd: u8, payload: &[u8]) -> [u8; MAX_FRAME_BYTES] {
+        let mut f = [0u8; MAX_FRAME_BYTES];
+        let n = encode_frame(cmd, payload, &mut f).unwrap();
+        f[n] = 0; // not used
+        f
+    }
+
+    #[test]
+    fn stream_framer_extracts_frame_byte_by_byte() {
+        let mut payload = [0u8; 8];
+        payload.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let frame = make_frame(commands::CONNECT, &payload);
+        let flen = match scan(&frame) {
+            FrameParse::Complete { frame_len, .. } => frame_len,
+            _ => 0,
+        };
+        let mut fr = StreamFramer::<512>::new(50);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        let mut got = None;
+        for &b in &frame[..flen] {
+            if let Some(n) = fr.push(b, &mut out) {
+                got = Some(n);
+                break;
+            }
+        }
+        assert_eq!(got, Some(flen));
+        fr.consume(flen);
+        assert_eq!(fr.buffered(), 0);
+    }
+
+    #[test]
+    fn stream_framer_idle_timeout_drops_partial() {
+        let mut fr = StreamFramer::<512>::new(5);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        let _ = fr.push(0x01, &mut out);
+        let _ = fr.push(0x88, &mut out);
+        assert_eq!(fr.buffered(), 2);
+        for _ in 0..6 {
+            fr.on_tick_1ms();
+        }
+        assert_eq!(fr.buffered(), 0);
+    }
+
+    #[test]
+    fn can_segmenter_single_and_multi() {
+        let mut seg = CanSegmenter::<256>::new();
+        let mut out = [0u8; 256];
+        // Single packet.
+        let data = [0xAAu8; 8];
+        assert_eq!(seg.push(can_hdr::SINGLE, &data, &mut out), Some(8));
+        // Multi-packet: first (total=3) + 2 consecutive.
+        assert_eq!(seg.push(can_hdr::FIRST | (3 << 2), &data, &mut out), None);
+        assert_eq!(seg.push(can_hdr::CONSECUTIVE | (1 << 2), &data, &mut out), None);
+        assert_eq!(
+            seg.push(can_hdr::CONSECUTIVE | (2 << 2), &data, &mut out),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn can_segmenter_out_of_order_resets() {
+        let mut seg = CanSegmenter::<256>::new();
+        let mut out = [0u8; 256];
+        let data = [0u8; 8];
+        assert_eq!(seg.push(can_hdr::FIRST | (3 << 2), &data, &mut out), None);
+        // Wrong sequence index -> reset, no frame.
+        assert_eq!(seg.push(can_hdr::CONSECUTIVE | (5 << 2), &data, &mut out), None);
+        assert!(!seg.active);
+    }
+
+    #[test]
+    fn bus_mux_first_frame_locks() {
+        let mut mux = BusMux::<3>::new();
+        let mut calls = [0usize; 3];
+        let ev = mux.poll(|t| {
+            calls[t] += 1;
+            if t == 1 {
+                Some(10)
+            } else {
+                None
+            }
+        });
+        assert_eq!(ev, MuxEvent::Frame { transport: 1, len: 10 });
+        assert_eq!(mux.locked(), Some(1));
+        // After lock, only transport 1 is polled.
+        let before = calls[1];
+        let _ = mux.poll(|t| {
+            calls[t] += 1;
+            None
+        });
+        assert_eq!(calls[1], before + 1);
+        assert_eq!(calls[0], 1); // polled once before lock
+        assert_eq!(calls[2], 0); // never polled (lock happened at t=1)
+    }
+}

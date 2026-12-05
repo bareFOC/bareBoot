@@ -1,0 +1,16 @@
+[package]
+name = "bareboot-framing"
+version = "0.1.0"
+edition = "2024"
+description = "Pure no_std framing/segmentation/multiplexing primitives for BareBoot UART/CAN/USB transports"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bareboot-protocol = { path = "../bareboot-protocol" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

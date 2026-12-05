@@ -5,6 +5,7 @@ members = [
     "crates/bareboot-core",
     "crates/bareboot-arch-cortexm",
     "crates/bareboot-arch-riscv",
+    "crates/bareboot-framing",
     "crates/bareboot-engine",
     "host/bareboot-client",
     "host/bareboot-cli",

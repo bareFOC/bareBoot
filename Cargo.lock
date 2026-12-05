@@ -123,6 +123,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bareboot-framing"
+version = "0.1.0"
+dependencies = [
+ "bareboot-protocol",
+]
+
+[[package]]
 name = "bareboot-protocol"
 version = "0.1.0"
 
