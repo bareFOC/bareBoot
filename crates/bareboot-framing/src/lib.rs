@@ -120,6 +120,10 @@ impl<const N: usize> StreamFramer<N> {
 }
 
 /// CAN segmentation header values (1-byte header at the start of each packet).
+///
+/// NOTE: Katapult does **not** use this header — its CAN transport is a raw
+/// byte stream chopped into 8-byte packets (see [`CanStream`]). This header
+/// scheme is an optional custom framing, not Katapult-compatible.
 pub mod can_hdr {
     /// Single frame: the whole 256-byte block fits in one packet.
     pub const SINGLE: u8 = 0x00;
@@ -127,6 +131,69 @@ pub mod can_hdr {
     pub const FIRST: u8 = 0x01;
     /// Consecutive frame; low 6 bits = 1-based sequence index.
     pub const CONSECUTIVE: u8 = 0x02;
+}
+
+/// Katapult-compatible CAN byte-stream reassembler.
+///
+/// Katapult's CAN transport carries the framed command bytes as a raw byte
+/// stream split across 8-byte (Classic) or 64-byte (FD) CAN packets — there is
+/// **no** per-packet header. This reassembler concatenates incoming payloads
+/// and extracts complete `bareboot-protocol` frames via [`scan`], matching
+/// `canserial.c` (`receive_buf[192]`, `transmit_buf[96]`).
+///
+/// References upstream: `ref/katapult/src/generic/canserial.c`.
+pub struct CanStream<const N: usize = { MAX_FRAME_BYTES * 2 }> {
+    buf: ByteBuf<N>,
+}
+
+impl<const N: usize> CanStream<N> {
+    pub const fn new() -> Self {
+        Self { buf: ByteBuf::new() }
+    }
+
+    /// Feed one CAN packet payload (no header). Returns `Some(frame_len)` when
+    /// a complete frame is available in `out`.
+    pub fn push(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        if !self.buf.extend(data) {
+            // Overflow: drop oldest bytes, keep newest.
+            let overflow = (self.buf.len() + data.len()).saturating_sub(N);
+            self.buf.drop_front(overflow);
+            let _ = self.buf.extend(data);
+        }
+        match scan(self.buf.as_slice()) {
+            FrameParse::Complete { frame_len, .. } => {
+                let n = frame_len.min(out.len());
+                out[..n].copy_from_slice(&self.buf.as_slice()[..n]);
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// Consume `frame_len` bytes after the caller processed a frame.
+    pub fn consume(&mut self, frame_len: usize) {
+        self.buf.drop_front(frame_len);
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// Katapult CAN admin command IDs (11-bit standard IDs).
+pub mod can_admin {
+    /// Host → node: query unassigned nodes.
+    pub const QUERY_UNASSIGNED: u8 = 0x00;
+    /// Host → node: assign a canboot node id.
+    pub const SET_CANBOOT_NODEID: u8 = 0x11;
+    /// Host → node: clear the assigned node id.
+    pub const CLEAR_CANBOOT_NODEID: u8 = 0x12;
+    /// Node → host: "I need a node id" (with 6-byte UUID).
+    pub const RESP_NEED_NODEID: u8 = 0x20;
+    /// Base CAN id for a node's data channel: `(nodeid << 1) + 0x100`.
+    pub const DATA_ID_BASE: u32 = 0x100;
+    /// Node data rx id = base + 0; tx id = base + 1.
+    pub const TX_OFFSET: u32 = 1;
 }
 
 /// CAN segmenter: reassembles 8-byte Classic / 64-byte FD packets into a
@@ -311,6 +378,30 @@ mod tests {
             fr.on_tick_1ms();
         }
         assert_eq!(fr.buffered(), 0);
+    }
+
+    #[test]
+    fn can_stream_katapult_raw_reassembly() {
+        // Katapult: frame bytes chopped into 8-byte packets, no header.
+        let mut payload = [0u8; 16];
+        payload.copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6]);
+        let frame = make_frame(commands::CONNECT, &payload);
+        let flen = match scan(&frame) {
+            FrameParse::Complete { frame_len, .. } => frame_len,
+            _ => 0,
+        };
+        let mut cs = CanStream::<512>::new();
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        let mut got = None;
+        for chunk in frame[..flen].chunks(8) {
+            if let Some(n) = cs.push(chunk, &mut out) {
+                got = Some(n);
+                break;
+            }
+        }
+        assert_eq!(got, Some(flen));
+        cs.consume(flen);
+        assert_eq!(cs.buffered(), 0);
     }
 
     #[test]
