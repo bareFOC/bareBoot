@@ -98,7 +98,8 @@ impl<const N: usize> StreamFramer<N> {
         }
     }
 
-    fn try_extract(&self, out: &mut [u8]) -> Option<usize> {
+    /// Try to extract a buffered complete frame without adding new bytes.
+    pub fn try_extract(&self, out: &mut [u8]) -> Option<usize> {
         match scan(self.buf.as_slice()) {
             FrameParse::Complete { frame_len, .. } => {
                 let n = frame_len.min(out.len());
@@ -414,6 +415,60 @@ impl<H: CanHw, const N: usize> bareboot_core::BusTransport for CanBusTransport<H
     }
 }
 
+/// Synchronous byte-stream `BusTransport` over `embedded-io` `Read`+`Write`.
+///
+/// Covers UART and USB CDC-ACM (both are raw byte streams). Uses [`StreamFramer`]
+/// to reassemble frames and writes responses back. Build-only scaffold: a USB
+/// target wires `usbd-serial` (which implements `embedded_io::{Read,Write}`)
+/// into this; a UART target wires its `embedded-io` serial.
+pub struct StreamTransport<R: embedded_io::Read, W: embedded_io::Write, const N: usize = { MAX_FRAME_BYTES * 2 }> {
+    rx: R,
+    tx: W,
+    framer: StreamFramer<N>,
+}
+
+impl<R: embedded_io::Read, W: embedded_io::Write, const N: usize> StreamTransport<R, W, N> {
+    pub fn new(rx: R, tx: W, idle_timeout_ms: u32) -> Self {
+        Self { rx, tx, framer: StreamFramer::new(idle_timeout_ms) }
+    }
+}
+
+impl<R: embedded_io::Read, W: embedded_io::Write, const N: usize> bareboot_core::BusTransport
+    for StreamTransport<R, W, N>
+{
+    fn poll_rx(&mut self, buf: &mut [u8]) -> bareboot_core::PollEvent {
+        use bareboot_core::PollEvent;
+        // Re-check a buffered complete frame first.
+        if let Some(len) = self.framer.try_extract(buf) {
+            self.framer.consume(len);
+            return PollEvent::Frame(len);
+        }
+        let mut b = [0u8; 1];
+        loop {
+            match self.rx.read(&mut b) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Some(len) = self.framer.push(b[0], buf) {
+                        self.framer.consume(len);
+                        return PollEvent::Frame(len);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        PollEvent::None
+    }
+
+    fn send_tx(&mut self, frame: &[u8]) -> Result<(), bareboot_core::CoreError> {
+        self.tx.write_all(frame).map_err(|_| bareboot_core::CoreError::Transport)?;
+        self.tx.flush().map_err(|_| bareboot_core::CoreError::Transport)
+    }
+
+    fn tx_idle(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +643,60 @@ mod tests {
         let sent = (0x20u32 << 1) + 0x100 + 1;
         assert_eq!(t.hw.tx_count, (rlen + 7) / 8);
         assert_eq!(sent, (0x20 << 1) + 0x101);
+    }
+
+    struct MockStream {
+        rx: [u8; 64],
+        rx_len: usize,
+        rx_pos: usize,
+        tx: [u8; 64],
+        tx_len: usize,
+    }
+    impl MockStream {
+        fn new(data: &[u8]) -> Self {
+            let mut s = Self { rx: [0; 64], rx_len: data.len(), rx_pos: 0, tx: [0; 64], tx_len: 0 };
+            s.rx[..data.len()].copy_from_slice(data);
+            s
+        }
+    }
+    impl embedded_io::ErrorType for MockStream {
+        type Error = embedded_io::ErrorKind;
+    }
+    impl embedded_io::Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, embedded_io::ErrorKind> {
+            if self.rx_pos >= self.rx_len {
+                return Ok(0);
+            }
+            buf[0] = self.rx[self.rx_pos];
+            self.rx_pos += 1;
+            Ok(1)
+        }
+    }
+    impl embedded_io::Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, embedded_io::ErrorKind> {
+            self.tx[..buf.len()].copy_from_slice(buf);
+            self.tx_len = buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<(), embedded_io::ErrorKind> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stream_transport_uart_roundtrip() {
+        use bareboot_core::BusTransport;
+        let mut payload = [0u8; 8];
+        payload.copy_from_slice(&[4, 3, 2, 1, 8, 7, 6, 5]);
+        let frame = make_frame(commands::CONNECT, &payload);
+        let flen = match scan(&frame) {
+            FrameParse::Complete { frame_len, .. } => frame_len,
+            _ => 0,
+        };
+        let mut t = StreamTransport::<MockStream, MockStream>::new(MockStream::new(&frame[..flen]), MockStream::new(&[]), 50);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), bareboot_core::PollEvent::Frame(flen));
+        assert_eq!(&out[..flen], &frame[..flen]);
     }
 
     #[test]
