@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# CI gate for bareBoot: host tests + cross-compile all sync targets + size-regression check.
+#
+# Usage: scripts/ci_check.sh
+# Exit 0 = pass, non-zero = fail.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail=0
+note() { echo "[ci] $*"; }
+
+# --- 1. Host tests (core + framing + protocol) ---
+note "host tests"
+cargo test -p bareboot-core -p bareboot-framing -p bareboot-protocol || fail=1
+
+# --- 2. Cross-compile sync targets ---
+note "cross-compile stm32h503-i3c (thumbv8m.main-none-eabihf)"
+( cd targets/stm32h503-i3c && BAREBOOT_CONFIG=configs/bareboot-i2c2.cfg cargo build --release ) || fail=1
+
+note "cross-compile py32f072 (thumbv6m-none-eabi)"
+( cd targets/py32f072 && cargo build --release ) || fail=1
+
+# --- 3. Size-regression gate (vs recorded baselines) ---
+# Baselines: stm32h503-i3c (i2c2) and py32f072. Fail if current exceeds baseline.
+check_size() {
+    local elf="$1" baseline="$2" name="$3"
+    local cur
+    cur=$(arm-none-eabi-size "$elf" | awk 'NR==2{print $1+$2}')
+    note "$name: text+data=$cur bytes (baseline=$baseline)"
+    if [ "$cur" -gt "$baseline" ]; then
+        echo "[ci] FAIL: $name size $cur > baseline $baseline"
+        fail=1
+    fi
+}
+check_size targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c 12000 stm32h503-i3c
+check_size targets/py32f072/target/thumbv6m-none-eabi/release/bareboot-py32f072 8000 py32f072
+
+# --- 4. Katapult wire-compat (protocol byte test) ---
+note "katapult wire-compat"
+cargo test -p bareboot-protocol katapult_wire_compat || fail=1
+
+if [ "$fail" -ne 0 ]; then
+    echo "[ci] RESULT: FAIL"
+    exit 1
+fi
+echo "[ci] RESULT: PASS"
