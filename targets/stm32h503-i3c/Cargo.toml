@@ -6,6 +6,18 @@ description = "Pure Rust I3C-only BareBoot bootloader for STM32H503 (FishyServo)
 
 [workspace]
 
+[lib]
+name = "bareboot_stm32h503_i3c"
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "bareboot-stm32h503-i3c"
+path = "src/main.rs"
+test = false
+bench = false
+
 [dependencies]
 bareboot-core = { path = "../../crates/bareboot-core" }
 bareboot-arch-cortexm = { path = "../../crates/bareboot-arch-cortexm" }

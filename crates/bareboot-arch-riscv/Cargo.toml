@@ -1,0 +1,16 @@
+[package]
+name = "bareboot-arch-riscv"
+version = "0.1.0"
+edition = "2024"
+description = "RISC-V (WCH QingKe / CH32) ArchBoot implementation for BareBoot"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bareboot-core = { path = "../bareboot-core" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

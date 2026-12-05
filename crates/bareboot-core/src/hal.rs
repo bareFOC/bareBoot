@@ -109,7 +109,11 @@ pub enum PollEvent {
     None,
     Frame(usize),
     BusActivity,
+    /// A real bus reset (e.g. I3C RSTDAA, UART line reset): ends the boot window.
     BusReset,
+    /// An error-induced reset (e.g. I2C BERR/ARLO/OVR/TIMEOUT recovery): resets
+    /// idle + the writer session but does NOT end the boot window (D2/D3).
+    BusError,
 }
 
 /// Synchronous bus transport abstraction (I3C, I2C, CAN, UART, USB).

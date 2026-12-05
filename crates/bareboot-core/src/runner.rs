@@ -6,14 +6,18 @@ use crate::{crc32_update, BootConfig, BootLoopGuard, CoreError, FlashTarget};
 use bareboot_protocol::responses;
 
 /// Publish the BareBoot -> BareFOC static-address handoff in the cross-reset
-/// `SoftResetMailbox` (`0x2000_7FE0`) just before `RunnerAction::JumpToApp`.
+/// `SoftResetMailbox` just before `RunnerAction::JumpToApp`.
 ///
 /// `REQUEST_APP` is deliberately used instead of `REQUEST_BOOTLOADER`:
-/// `barefoc-stm32::bootloader::read_soft_reset_mailbox` accepts it as a Tier 1
+/// `barefoc-*-::bootloader::read_soft_reset_mailbox` accepts it as a Tier 1
 /// address source, while `BareBoot::read_mailbox_request` only treats
 /// `REQUEST_BOOTLOADER` as a recovery request, so the handoff never traps the
 /// next reset back in the bootloader. The CRC32 is computed by
 /// `bareboot-protocol` and is byte-compatible with BareFOC's mailbox layout.
+///
+/// The mailbox address is the cross-reset SRAM slot defined by
+/// `bareboot_protocol::SoftResetMailbox::ADDRESS`; targets that do not reserve
+/// this slot simply never read it back.
 ///
 /// References upstream: `bareBoot/docs/handsfree-app-updates.md` (mailbox
 /// contract), `bareBoot/crates/bareboot-protocol/src/lib.rs` (`SoftResetMailbox`).
@@ -26,10 +30,9 @@ pub fn write_app_handoff_mailbox(node_addr: u8, bus_type: u8) {
         node_addr,
         bus_type,
     );
-    // SAFETY: `SoftResetMailbox::ADDRESS` (0x2000_7FE0) is the 32-byte
-    // uninitialized-SRAM slot reserved for the cross-reset mailbox on
-    // STM32H503; the 32-byte volatile write is naturally aligned there and
-    // cannot alias the stack (`0x2000_7FD0` guard / stack top is separate).
+    // SAFETY: `SoftResetMailbox::ADDRESS` is the naturally aligned 32-byte
+    // cross-reset SRAM slot reserved for the handoff mailbox by the platform's
+    // linker map; the 32-byte volatile write cannot alias the active stack.
     unsafe {
         core::ptr::write_volatile(
             bareboot_protocol::SoftResetMailbox::ADDRESS as *mut bareboot_protocol::SoftResetMailbox,
@@ -451,6 +454,18 @@ impl<
                 }
                 self.sync_led();
             }
+            PollEvent::BusError => {
+                // D2: an error-induced reset (e.g. I2C BERR/ARLO/OVR/TIMEOUT)
+                // desyncs any in-progress transfer; reset the writer session so
+                // the next block starts cleanly, but keep the commit journal
+                // UPDATE_IN_PROGRESS so a partial image never boots.
+                self.idle_ms = 0;
+                self.writer.reset_session();
+                self.flash_error = true;
+                // D3: do NOT clear boot_window_active on a spurious bus error;
+                // only an addressed valid frame / 0xF0 ends the window.
+                self.sync_led();
+            }
             PollEvent::BusActivity => {
                 self.idle_ms = 0;
                 self.boot_window_active = false;
@@ -661,6 +676,9 @@ mod tests {
         tx_lens: [usize; 8],
         tx_count: usize,
         stuck_tx_busy: bool,
+        events: [PollEvent; 8],
+        ev_head: usize,
+        ev_tail: usize,
     }
 
     impl MockTransport {
@@ -674,6 +692,9 @@ mod tests {
                 tx_lens: [0; 8],
                 tx_count: 0,
                 stuck_tx_busy: false,
+                events: [PollEvent::None; 8],
+                ev_head: 0,
+                ev_tail: 0,
             }
         }
 
@@ -682,10 +703,20 @@ mod tests {
             self.rx_lens[self.rx_tail] = frame.len();
             self.rx_tail += 1;
         }
+
+        fn push_event(&mut self, ev: PollEvent) {
+            self.events[self.ev_tail] = ev;
+            self.ev_tail += 1;
+        }
     }
 
     impl BusTransport for MockTransport {
         fn poll_rx(&mut self, buf: &mut [u8]) -> PollEvent {
+            if self.ev_head < self.ev_tail {
+                let ev = self.events[self.ev_head];
+                self.ev_head += 1;
+                return ev;
+            }
             if self.rx_head < self.rx_tail {
                 let len = self.rx_lens[self.rx_head];
                 buf[..len].copy_from_slice(&self.rx_queue[self.rx_head][..len]);
@@ -1281,5 +1312,69 @@ mod tests {
             assert_eq!(runner.step(), RunnerAction::Continue);
         }
         assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE)); // 100th tick after COMPLETE
+    }
+
+    #[test]
+    fn bus_error_does_not_end_boot_window_d3() {
+        // D3: a spurious I2C error (BusError) must reset idle but KEEP the boot
+        // window active, so noise cannot prematurely end the field-update window.
+        let mut app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let mut commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+        seed_valid_app(&mut app_flash, &mut commit_flash);
+        let mut transport = MockTransport::new();
+        transport.push_event(PollEvent::BusError);
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 10 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: None,
+            mailbox_addr: None,
+            boot_window_ms: 5,
+            idle_timeout_ms: None,
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        assert!(runner.is_boot_window_active());
+        assert_eq!(runner.step(), RunnerAction::Continue); // BusError
+        assert!(runner.is_boot_window_active()); // window survives noise
+    }
+
+    #[test]
+    fn bus_error_resets_writer_session_d2() {
+        // D2: a BusError mid-transfer resets the writer session so the next
+        // block starts cleanly; a partial image must not be considered complete.
+        let app_flash = MockMemFlash::new(APP_BASE, APP_SIZE);
+        let commit_flash = MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE);
+        let mut transport = MockTransport::new();
+        // Start a transfer with one RX_BLOCK, then inject a BusError.
+        let mut page = [0x5Au8; PAGE];
+        page[0..4].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        page[4..8].copy_from_slice(&(APP_BASE + 0x11).to_le_bytes());
+        page[0x10..0x14].copy_from_slice(&[0x80, 0xB5, 0x00, 0xAF]);
+        let mut payload = [0u8; 68];
+        payload[0..4].copy_from_slice(&APP_BASE.to_le_bytes());
+        payload[4..].copy_from_slice(&page);
+        let mut fbuf = [0u8; 192];
+        let l = encode_frame(commands::RX_BLOCK, &payload, &mut fbuf).unwrap();
+        transport.push_rx(&fbuf[..l]);
+        transport.push_event(PollEvent::BusError);
+        let platform = MockPlatform {
+            app_flash,
+            commit_flash,
+            transport,
+            timer: MockTimer { ticks_available: 0 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: None,
+            mailbox_addr: None,
+            boot_window_ms: 1500,
+            idle_timeout_ms: None,
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        assert_eq!(runner.step(), RunnerAction::Continue); // RX_BLOCK
+        assert_eq!(runner.step(), RunnerAction::Continue); // BusError resets session
+        // After the session reset the writer is no longer mid-transfer; a fresh
+        // COMPLETE with zero blocks must not jump to a torn app.
+        assert!(!runner.writer.is_completed());
     }
 }

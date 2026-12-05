@@ -4,6 +4,7 @@ members = [
     "crates/bareboot-protocol",
     "crates/bareboot-core",
     "crates/bareboot-arch-cortexm",
+    "crates/bareboot-arch-riscv",
     "crates/bareboot-engine",
     "host/bareboot-client",
     "host/bareboot-cli",
@@ -32,6 +33,7 @@ version = "0.1.0"
 bareboot-protocol = { path = "crates/bareboot-protocol" }
 bareboot-core = { path = "crates/bareboot-core" }
 bareboot-arch-cortexm = { path = "crates/bareboot-arch-cortexm" }
+bareboot-arch-riscv = { path = "crates/bareboot-arch-riscv" }
 bareboot-engine = { path = "crates/bareboot-engine" }
 
 [profile.release]
