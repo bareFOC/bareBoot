@@ -32,6 +32,15 @@ impl ArchBoot for RiscvArch {
     unsafe fn jump_to_app(app_base: u32) -> ! {
         #[cfg(target_arch = "riscv32")]
         unsafe {
+            // Mask all WCH QingKe PFIC interrupts before transferring control.
+            // PFIC_ICER (0xE000_E020) is a write-1-to-clear enable register;
+            // writing all-ones disables every interrupt source. This is the
+            // RISC-V analogue of the Cortex-M NVIC_ICER clear in
+            // bareboot-arch-cortexm. (PFIC reset key is datasheet-pending and
+            // intentionally not used here; only the safe ICER clear is done.)
+            const PFIC_ICER: *mut u32 = 0xE000_E020 as *mut u32;
+            core::ptr::write_volatile(PFIC_ICER, 0xFFFF_FFFF);
+
             // Disable machine-mode interrupts and install the application trap
             // vector before flushing the instruction cache and branching.
             core::arch::asm!("csrrw x0, mstatus, x0");
