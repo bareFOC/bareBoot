@@ -1031,6 +1031,7 @@ struct UartTransport {
     rx_len: usize,
     comm_pulse_ms: u16,
     iwdg_active: bool,
+    idle_ms: u32,
 }
 
 #[cfg(host_uart)]
@@ -1052,6 +1053,7 @@ impl UartTransport {
             rx_len: 0,
             comm_pulse_ms: 0,
             iwdg_active,
+            idle_ms: 0,
         }
     }
 }
@@ -1069,6 +1071,12 @@ impl BusTransport for UartTransport {
                 comm_led_set(false);
             }
         }
+        // D-UART: partial-frame idle resync. If no byte for 50 ms, drop any
+        // half-received frame so a dead host cannot wedge the parser.
+        self.idle_ms = self.idle_ms.saturating_add(1);
+        if self.idle_ms >= 50 && self.rx_len > 0 {
+            self.rx_len = 0;
+        }
     }
 
     fn poll_rx(&mut self, buf: &mut [u8]) -> PollEvent {
@@ -1078,9 +1086,12 @@ impl BusTransport for UartTransport {
             let errs = isr & 0x0F; // PE | FE | NE | ORE
             if errs != 0 {
                 write_volatile(USART_ICR, errs);
+                // D-UART: framing error -> drop partial frame, resync.
+                self.rx_len = 0;
             }
             while (read_volatile(USART_ISR) & (1 << 5)) != 0 {
                 let b = (read_volatile(USART_RDR) & 0xFF) as u8;
+                self.idle_ms = 0; // any byte resets the idle resync timer
                 if self.rx_len < self.rx_buf.len() {
                     self.rx_buf[self.rx_len] = b;
                     self.rx_len += 1;
