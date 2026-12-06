@@ -120,25 +120,23 @@ where
             encode_ack(responses::ACK, &ack_payload, output)
         }
         commands::DIAG => {
-            // Read commit record (commit_base = app_end) + compute app CRC32.
+            // Read commit record (commit_base = app_end) + compute FULL app CRC32.
             let commit_base = writer.config().app_end;
             let mut commit = [0u8; 16];
             let _ = writer.read_commit_bytes(commit_base, &mut commit);
             let w = |i: usize| u32::from_le_bytes([commit[i*4], commit[i*4+1], commit[i*4+2], commit[i*4+3]]);
             let magic = w(0); let state = w(1); let app_len = w(2); let app_crc = w(3);
-            // compute CRC32 of the app
+            let app_base = writer.config().app_base;
             let mut crc = 0xFFFF_FFFFu32;
             let mut buf = [0u8; 64];
             let mut off = 0u32;
-            let app_base = writer.config().app_base;
-            while off < app_len.min(4096) {
-                let chunk = (app_len.min(4096) - off).min(64) as usize;
+            while off < app_len {
+                let chunk = (app_len - off).min(buf.len() as u32) as usize;
                 if writer.read_bytes(app_base + off, &mut buf[..chunk]).is_err() { break; }
                 crc = crate::crc32_update(crc, &buf[..chunk]);
                 off += chunk as u32;
             }
             let computed = !crc;
-            let integrity = magic == 0x4242_5354 && state == 0x4242_0002 && app_len == writer.written_len() && app_crc == writer.app_crc32();
             let mut p = [0u8; 25];
             write_u32_le(&mut p, 0, commands::DIAG as u32);
             write_u32_le(&mut p, 4, magic);
@@ -146,7 +144,7 @@ where
             write_u32_le(&mut p, 12, app_len);
             write_u32_le(&mut p, 16, app_crc);
             write_u32_le(&mut p, 20, computed);
-            p[24] = integrity as u8;
+            p[24] = (computed == app_crc) as u8;
             encode_ack(responses::ACK, &p[..25], output)
         }
         _ => encode_command_error(output),
