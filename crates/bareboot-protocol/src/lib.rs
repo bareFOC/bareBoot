@@ -72,6 +72,8 @@ pub mod commands {
     pub const REQ_BLOCK: u8 = 0x14;
     pub const COMPLETE: u8 = 0x15;
     pub const GET_CANBUS_ID: u8 = 0x16;
+    /// Diagnostic: report commit state + app CRC (host debug).
+    pub const DIAG: u8 = 0x17;
 }
 
 pub mod responses {

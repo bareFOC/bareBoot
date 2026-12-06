@@ -199,6 +199,10 @@ impl<F: FlashRegion, CF: FlashRegion, const COMMIT_SIZE: usize, const COMMIT_ALI
 
     fn read_uid(&mut self, _out: &mut [u8; 12]) {}
 
+    fn read_commit_bytes(&mut self, addr: u32, out: &mut [u8]) -> Result<(), CoreError> {
+        self.commit_flash.read_bytes(addr, out)
+    }
+
     unsafe fn boot_jump(_app_entry: u32) -> ! {
         loop {
             core::hint::spin_loop();

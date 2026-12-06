@@ -272,6 +272,11 @@ impl<F: FlashTarget, const PAGE: usize> PagedWriter<F, PAGE> {
         self.flash.read_bytes(addr, out)
     }
 
+    /// Read the commit-state region (for diagnostics).
+    pub fn read_commit_bytes(&mut self, addr: u32, out: &mut [u8]) -> Result<(), CoreError> {
+        self.flash.read_commit_bytes(addr, out)
+    }
+
     /// Persist an opaque commit-state record via the underlying flash target.
     pub fn write_commit_record(&mut self, record: &[u8]) -> Result<(), CoreError> {
         self.feed_watchdog();

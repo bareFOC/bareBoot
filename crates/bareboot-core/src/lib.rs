@@ -35,6 +35,12 @@ pub trait FlashTarget {
     fn on_update_complete(&mut self, _app_len: u32, _app_crc32: u32) -> Result<(), CoreError> {
         Ok(())
     }
+
+    /// Read the target-owned commit-state region (for diagnostics).
+    /// Defaults to unsupported.
+    fn read_commit_bytes(&mut self, _addr: u32, _out: &mut [u8]) -> Result<(), CoreError> {
+        Err(CoreError::Flash)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
