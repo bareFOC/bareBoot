@@ -429,7 +429,11 @@ fn main() {
     } else {
         parsed.host_peripheral.as_str()
     };
-    if protocol == "uart" {
+    if protocol == "usb" {
+        if !peripheral.starts_with("USB") {
+            panic!("host protocol 'usb' conflicts with peripheral '{peripheral}' (expected USB peripheral, e.g. USBFS)");
+        }
+    } else if protocol == "uart" {
         if !peripheral.starts_with("USART") {
             panic!("host protocol 'uart' conflicts with peripheral '{peripheral}' (expected USART peripheral)");
         }
@@ -446,11 +450,18 @@ fn main() {
         "i2c" => println!("cargo:rustc-cfg=host_i2c"),
         "i3c" => println!("cargo:rustc-cfg=host_i3c"),
         "uart" => println!("cargo:rustc-cfg=host_uart"),
-        other => panic!("unsupported host protocol '{other}' (expected 'i2c', 'i3c', or 'uart')"),
+        "usb" => {
+            if std::env::var_os("CARGO_FEATURE_HOST_USB").is_none() {
+                panic!("host protocol 'usb' requires --features host-usb");
+            }
+            println!("cargo:rustc-cfg=host_usb");
+        }
+        other => panic!("unsupported host protocol '{other}' (expected 'i2c', 'i3c', 'uart', or 'usb')"),
     }
     println!("cargo:rustc-check-cfg=cfg(host_i2c)");
     println!("cargo:rustc-check-cfg=cfg(host_i3c)");
     println!("cargo:rustc-check-cfg=cfg(host_uart)");
+    println!("cargo:rustc-check-cfg=cfg(host_usb)");
 
     let mut safe_pins = toml_safe_pins;
     if let Ok(raw) = env::var("BAREBOOT_SAFE_PINS") {
@@ -513,6 +524,7 @@ fn main() {
             "I3C1" => (4, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
             "I2C1" => (4, 0x4000_5400, 0x074, 0x09C, 21, 0x4000_5C00, 0x074, 0x09C, 23),
             "I2C2" => (8, 0x4000_5800, 0x074, 0x09C, 22, 0x4000_5C00, 0x074, 0x09C, 23),
+            "USBFS" => (10, 0x4000_5800, 0x074, 0x09C, 22, 0x4000_5C00, 0x074, 0x09C, 23),
             _ => (3, 0x4000_5400, 0x074, 0x09C, 21, 0x4400_3000, 0x080, 0x0A8, 9), // I3C2
         };
 

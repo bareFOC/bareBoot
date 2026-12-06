@@ -15,3 +15,6 @@ target/
 # Python cache
 __pycache__/
 *.pyc
+
+# stale build artifacts (build outputs belong in target/)
+artifacts/

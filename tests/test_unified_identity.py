@@ -11,7 +11,7 @@ Verifies:
    - Tier 3: Blank/unprogrammed flash falls back to deterministic UID address.
    - Corrupt mailbox fails CRC32 and safely cascades to flash or fallback.
 5. STM32H503 binary artifact verification:
-   - artifacts/bareboot-stm32h503-i3c-i2c.bin validity and vector table.
+   - Built bootloader .bin validity and vector table (BAREBOOT_BIN or target build output).
 """
 
 import os
@@ -210,11 +210,18 @@ class TestUnifiedIdentityAndAddressing(unittest.TestCase):
 
     def test_firmware_binary_artifact(self):
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        bin_path = os.path.join(repo_root, "artifacts", "bareboot-stm32h503-i3c-i2c.bin")
-        self.assertTrue(os.path.exists(bin_path), f"Artifact missing: {bin_path}")
+        bin_path = os.environ.get(
+            "BAREBOOT_BIN",
+            os.path.join(
+                repo_root,
+                "targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c.bin",
+            ),
+        )
+        if not os.path.exists(bin_path):
+            self.skipTest(f"bootloader .bin not built (set BAREBOOT_BIN): {bin_path}")
         size = os.path.getsize(bin_path)
         self.assertGreater(size, 2048)
-        self.assertLess(size, 8192)
+        self.assertLess(size, 16384)  # must fit the 16 KiB bootloader slot
 
         with open(bin_path, "rb") as f:
             data = f.read()

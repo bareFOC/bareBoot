@@ -35,6 +35,11 @@ check_size() {
 check_size targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c 12000 stm32h503-i3c
 check_size targets/py32f072/target/thumbv6m-none-eabi/release/bareboot-py32f072 8000 py32f072
 
+# --- 3b. USB build (must fit the 16 KiB slot) ---
+note "cross-compile stm32h503-i3c USB (host-usb, diag off)"
+( cd targets/stm32h503-i3c && BAREBOOT_CONFIG=configs/bareboot-usb.cfg cargo build --release --no-default-features --features host-usb ) || fail=1
+check_size targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c 16384 stm32h503-usb
+
 # --- 4. Katapult wire-compat (protocol byte test) ---
 note "katapult wire-compat"
 cargo test -p bareboot-protocol katapult_wire_compat || fail=1

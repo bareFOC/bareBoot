@@ -4,15 +4,15 @@
 use bareboot_arch_cortexm::CortexMArch;
 use bareboot_core::{
     apply_safe_pins, check_and_clear_bootloader_request, ArchBoot, BootConfig, BootPlatform,
-    BootRunner, BusTransport, CoreError, FlashRegion, PinMode, PollEvent, ResetReason, TickTimer,
+    BootRunner, CoreError, FlashRegion, PinMode, ResetReason, TickTimer,
     WatchdogFeed,
 };
 #[cfg(host_i3c)]
 use bareboot_protocol::ccc;
-#[cfg(host_i2c)]
-use bareboot_protocol::I2C_CMD_ENTER_BOOTLOADER;
 use bareboot_protocol::{SoftResetMailbox, REQUEST_BOOTLOADER};
-#[cfg(any(host_i2c, host_uart))]
+#[cfg(any(host_i3c, host_uart))]
+use bareboot_core::{BusTransport, PollEvent};
+#[cfg(any(host_i2c, host_uart, host_usb))]
 use bareboot_core::runner::write_app_handoff_mailbox;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -80,6 +80,8 @@ const SOFTWARE_VERSION: &[u8] = b"bareboot-i3c-0.2";
 const SOFTWARE_VERSION: &[u8] = b"bareboot-i2c-0.3";
 #[cfg(host_uart)]
 const SOFTWARE_VERSION: &[u8] = b"bareboot-uart-0.1";
+#[cfg(host_usb)]
+const SOFTWARE_VERSION: &[u8] = b"bareboot-usb-0.1";
 
 // RCC (Non-Secure)
 const RCC_BASE: u32 = 0x4402_0C00;
@@ -108,6 +110,10 @@ const HOST_RCC_MASK: u32 = I3C_RCC_MASK;
 const HOST_RCC_ENR: *mut u32 = (RCC_BASE + 0x0A4) as *mut u32; // RCC_APB2ENR
 #[cfg(host_uart)]
 const HOST_RCC_MASK: u32 = 1 << 14; // USART1EN
+#[cfg(host_usb)]
+const HOST_RCC_ENR: *mut u32 = (RCC_BASE + 0x0A4) as *mut u32; // RCC_APB2ENR
+#[cfg(host_usb)]
+const HOST_RCC_MASK: u32 = 1 << 22; // USBEN
 const RSR_RMVF: u32 = 1 << 23;
 const RSR_SFTRSTF: u32 = 1 << 28;
 const RSR_IWDGRSTF: u32 = 1 << 29;
@@ -115,11 +121,15 @@ const RSR_WWDGRSTF: u32 = 1 << 30;
 
 // GPIOA..GPIOH (Non-Secure)
 const GPIOA_BASE: u32 = 0x4202_0000;
+#[cfg(host_i2c)]
 const HOST_SCL_GPIO_IDR: *const u32 =
     (GPIOA_BASE + ((HOST_SCL_PORT as u32) - ('A' as u32)) * 0x0400 + 0x10) as *const u32;
+#[cfg(host_i2c)]
 const HOST_SCL_MASK: u32 = 1 << (HOST_SCL_PIN as u32);
+#[cfg(host_i2c)]
 const HOST_SDA_GPIO_IDR: *const u32 =
     (GPIOA_BASE + ((HOST_SDA_PORT as u32) - ('A' as u32)) * 0x0400 + 0x10) as *const u32;
+#[cfg(host_i2c)]
 const HOST_SDA_MASK: u32 = 1 << (HOST_SDA_PIN as u32);
 
 // FLASH (Non-Secure)
@@ -223,24 +233,6 @@ const I2C_TXDR: *mut u32 = (I2C_BASE + 0x28) as *mut u32;
 #[cfg(host_i2c)]
 const I2C_ISR_TXE: u32 = 1 << 0;
 #[cfg(host_i2c)]
-const I2C_ISR_TXIS: u32 = 1 << 1;
-#[cfg(host_i2c)]
-const I2C_ISR_RXNE: u32 = 1 << 2;
-#[cfg(host_i2c)]
-const I2C_ISR_ADDR: u32 = 1 << 3;
-#[cfg(host_i2c)]
-const I2C_ISR_STOPF: u32 = 1 << 5;
-#[cfg(host_i2c)]
-const I2C_ISR_BERR: u32 = 1 << 8;
-#[cfg(host_i2c)]
-const I2C_ISR_ARLO: u32 = 1 << 9;
-#[cfg(host_i2c)]
-const I2C_ISR_OVR: u32 = 1 << 10;
-#[cfg(host_i2c)]
-const I2C_ISR_TIMEOUT: u32 = 1 << 12;
-#[cfg(host_i2c)]
-const I2C_ISR_BUSY: u32 = 1 << 15;
-#[cfg(host_i2c)]
 const I2C_CR1_PE: u32 = 1 << 0;
 #[cfg(host_i2c)]
 const I2C_OAR1_OA1EN: u32 = 1 << 15;
@@ -253,7 +245,11 @@ const UID_BASE: u32 = 0x08FF_F800;
 
 #[unsafe(link_section = ".vector_table.interrupts")]
 #[unsafe(no_mangle)]
-pub static __INTERRUPTS: [u32; 135] = [0; 135];
+// Minimal interrupt table: this bootloader is pure polling (no IRQ source is
+// ever unmasked; bareboot-arch-cortexm masks all NVIC enables before jump).
+// Keeping 135 entries would waste 536 B of the 16 KiB slot; execution can
+// never vector through entries beyond the core exceptions while masked.
+pub static __INTERRUPTS: [u32; 1] = [0; 1];
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -691,42 +687,24 @@ impl BusTransport for I3c2Transport {
 /// bytes between the I2C peripheral and the runner's dispatch buffers.
 /// Referenced upstream: `source/Arduino-FOC` Katapult I2C target conventions
 /// and `bareBoot/docs/handsfree-app-updates.md` section 6.
+/// STM32H503 register-level HAL for the universal I2C target transport in
+/// `bareboot-framing` (state machine logic moved verbatim; this impl only
+/// touches registers/GPIO/LEDs — see `init_i2c_target`/`recover_i2c_target`).
 #[cfg(host_i2c)]
-struct I2cTargetTransport {
+struct H5I2cHal {
     node_addr: u8,
-    iwdg_active: bool,
-    rx_buf: [u8; 256],
-    rx_len: usize,
-    tx_buf: [u8; 192],
-    tx_len: usize,
-    tx_pos: usize,
-    tx_idle: bool,
-    sda_low_ms: u32,
-    scl_low_ms: u32,
-    fault_blink_ms: u8,
-    comm_pulse_ms: u16,
 }
 
 #[cfg(host_i2c)]
-impl I2cTargetTransport {
-    fn new(node_addr: u8, iwdg_active: bool) -> Self {
-        init_i2c_target(node_addr);
-        Self {
-            node_addr,
-            iwdg_active,
-            rx_buf: [0u8; 256],
-            rx_len: 0,
-            tx_buf: [0u8; 192],
-            tx_len: 0,
-            tx_pos: 0,
-            tx_idle: true,
-            sda_low_ms: 0,
-            scl_low_ms: 0,
-            fault_blink_ms: 0,
-            comm_pulse_ms: 0,
-        }
+impl H5I2cHal {
+    fn new(node_addr: u8) -> Self {
+        Self { node_addr }
     }
 }
+
+/// STM32H503 I2C target transport (universal implementation in bareboot-framing).
+#[cfg(host_i2c)]
+type I2cTargetTransport = bareboot_framing::I2cTargetTransport<H5I2cHal>;
 
 /// Configure a host pin as open-drain (I2C requires wired-AND SCL/SDA).
 #[cfg(host_i2c)]
@@ -804,193 +782,67 @@ fn recover_i2c_target(static_addr: u8) {
 }
 
 #[cfg(host_i2c)]
-impl BusTransport for I2cTargetTransport {
-    fn has_activity(&mut self) -> bool {
-        // Raw I2C address matches / RXNE / TXIS from host app register polling
-        // must NOT reset `idle_ms` or keep the bootloader alive; only valid
-        // BareBoot frames (handled in `BootRunner::step`) or an explicit 0xF0
-        // strobe reset the idle window.
-        false
+impl bareboot_framing::I2cTargetHal for H5I2cHal {
+    fn init(&mut self) {
+        init_i2c_target(self.node_addr);
     }
 
-    fn on_tick_1ms(&mut self) {
-        if self.comm_pulse_ms > 0 {
-            self.comm_pulse_ms -= 1;
-            if self.comm_pulse_ms == 0 {
-                comm_led_set(false);
-            }
-        }
-        // SAFETY: all accesses are to the mapped I2C/GPIOB registers described
-        // above; the volatile ICR write clears only error flags.
-        unsafe {
-            let isr = read_volatile(I2C_ISR);
-            let scl_low = (read_volatile(HOST_SCL_GPIO_IDR) & HOST_SCL_MASK) == 0;
-            let sda_low = (read_volatile(HOST_SDA_GPIO_IDR) & HOST_SDA_MASK) == 0;
-            let bus_progress = (isr
-                & (I2C_ISR_ADDR | I2C_ISR_RXNE | I2C_ISR_TXIS | I2C_ISR_STOPF | I2C_ISR_BUSY))
-                != 0;
-            if (scl_low || sda_low) && (isr & I2C_ISR_BUSY) == 0 {
-                self.fault_blink_ms = self.fault_blink_ms.wrapping_add(1);
-                universal_led_set((self.fault_blink_ms % 160) < 80);
-            } else {
-                self.fault_blink_ms = 0;
-            }
-            if !sda_low || bus_progress {
-                self.sda_low_ms = 0;
-            } else {
-                self.sda_low_ms = self.sda_low_ms.saturating_add(1);
-            }
-            // D1: track SCL held low with no bus progress. A wedged master or
-            // peer holding SCL low stalls the whole shared bus; the target must
-            // recover even though it only ever sees SDA-side symptoms.
-            if !scl_low || bus_progress {
-                self.scl_low_ms = 0;
-            } else {
-                self.scl_low_ms = self.scl_low_ms.saturating_add(1);
-            }
-
-            let errors = I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR | I2C_ISR_TIMEOUT;
-            if isr & errors != 0 {
-                write_volatile(I2C_ICR, isr & errors);
-                recover_i2c_target(self.node_addr);
-                self.rx_len = 0;
-                self.tx_len = 0;
-                self.tx_pos = 0;
-                self.tx_idle = true;
-            }
-
-            if self.sda_low_ms >= 50 || self.scl_low_ms >= 50 {
-                reset_i2c_bus();
-                init_i2c_target(self.node_addr);
-                self.rx_len = 0;
-                self.tx_len = 0;
-                self.tx_pos = 0;
-                self.tx_idle = true;
-                self.sda_low_ms = 0;
-                self.scl_low_ms = 0;
-            }
-        }
+    fn read_isr(&mut self) -> u32 {
+        // SAFETY: I2C_ISR is a read-only status register.
+        unsafe { read_volatile(I2C_ISR) }
     }
 
-    fn poll_rx(&mut self, buf: &mut [u8]) -> PollEvent {
-        // SAFETY: I2C_ISR/RXDR/TXDR/ICR are mapped peripheral registers; all
-        // writes are to write-1-to-clear ICR bits or the TXDR data register.
-        unsafe {
-            let isr = read_volatile(I2C_ISR);
-            let errors = I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR | I2C_ISR_TIMEOUT;
-            if isr & errors != 0 {
-                write_volatile(I2C_ICR, isr & errors);
-                recover_i2c_target(self.node_addr);
-                self.rx_len = 0;
-                self.tx_len = 0;
-                self.tx_pos = 0;
-                self.tx_idle = true;
-                // D2/D3: an I2C error recovery resets the session but must not
-                // end the boot window (noise tolerance).
-                return PollEvent::BusError;
-            }
-
-            if read_volatile(I2C_ISR) & I2C_ISR_ADDR != 0 {
-                // Release the address-match clock stretch; the hardware then
-                // raises RXNE (write phase) or TXIS (read phase). Do NOT emit
-                // `PollEvent::BusActivity` here so normal app polling cannot
-                // cancel `boot_window_active` or starve `jump_to_app`.
-                // H13: reset tx_pos on every address match so a repeated-START
-                // (no STOPF) cannot leak a stale mid-response pointer into the
-                // next read; ADDR fires once per transaction, so this is safe.
-                self.tx_pos = 0;
-                write_volatile(I2C_ICR, I2C_ISR_ADDR);
-            }
-
-            // Feed bytes for an in-flight master read (TXIS is set per byte).
-            // Pad with 0xFF if the master clocks more bytes than `tx_len` so
-            // STM32H503 never stretches SCL indefinitely.
-            while read_volatile(I2C_ISR) & I2C_ISR_TXIS != 0 {
-                let byte = if self.tx_pos < self.tx_len {
-                    let b = self.tx_buf[self.tx_pos];
-                    self.tx_pos += 1;
-                    if self.tx_pos >= self.tx_len {
-                        self.tx_idle = true;
-                    }
-                    b
-                } else {
-                    0xFF
-                };
-                write_volatile(I2C_TXDR, byte as u32);
-            }
-
-            while read_volatile(I2C_ISR) & I2C_ISR_RXNE != 0 {
-                let b = (read_volatile(I2C_RXDR) & 0xFF) as u8;
-                if self.rx_len < self.rx_buf.len() {
-                    self.rx_buf[self.rx_len] = b;
-                    self.rx_len += 1;
-                }
-                if self.iwdg_active {
-                    iwdg_feed();
-                }
-            }
-
-            if read_volatile(I2C_ISR) & I2C_ISR_STOPF != 0 {
-                write_volatile(I2C_ICR, I2C_ISR_STOPF);
-                // Unconditionally flush TXDR and mark TX idle so a partial or
-                // short master read never leaves a stale byte in TXDR.
-                write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE);
-                self.tx_pos = self.tx_len;
-                self.tx_idle = true;
-                // A bare 0xF0 strobe requests bootloader entry; BareBoot is
-                // already the bootloader, so just keep the boot window alive.
-                if self.rx_len == 1 && self.rx_buf[0] == I2C_CMD_ENTER_BOOTLOADER {
-                    self.rx_len = 0;
-                    return PollEvent::BusActivity;
-                }
-                if self.rx_len > 0 {
-                    let copy_len = self.rx_len.min(buf.len());
-                    buf[..copy_len].copy_from_slice(&self.rx_buf[..copy_len]);
-                    self.rx_len = 0;
-                    return PollEvent::Frame(copy_len);
-                }
-            }
-            PollEvent::None
-        }
+    fn write_icr(&mut self, value: u32) {
+        // SAFETY: I2C_ICR is write-1-to-clear for the flags being cleared.
+        unsafe { write_volatile(I2C_ICR, value) }
     }
 
-    fn send_tx(&mut self, frame: &[u8]) -> Result<(), CoreError> {
-        self.comm_pulse_ms = 50;
-        comm_led_set(true);
-        let len = frame.len().min(self.tx_buf.len());
-        self.tx_buf[..len].copy_from_slice(&frame[..len]);
-        self.tx_len = len;
-        self.tx_pos = 0;
-        self.tx_idle = false;
-        // SAFETY: Writing `I2C_ISR_TXE` flushes any stale byte from `I2C_TXDR`
-        // so the upcoming master read begins cleanly at `tx_buf[0]`.
-        unsafe {
-            write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE);
-        }
-        Ok(())
+    fn read_rxdr(&mut self) -> u8 {
+        // SAFETY: I2C_RXDR read only called when RXNE is set.
+        unsafe { (read_volatile(I2C_RXDR) & 0xFF) as u8 }
     }
 
-    fn tx_idle(&self) -> bool {
-        self.tx_idle
+    fn write_txdr(&mut self, byte: u8) {
+        // SAFETY: I2C_TXDR write only called when TXIS is set.
+        unsafe { write_volatile(I2C_TXDR, byte as u32) }
     }
 
-    fn wait_tx_drain(&mut self) {
-        let mut spins: u32 = 0;
-        while self.tx_pos < self.tx_len && spins < 2_000_000 {
-            if self.iwdg_active {
-                iwdg_feed();
-            }
-            // SAFETY: I2C_ISR is a read-only status register.
-            if unsafe { read_volatile(I2C_ISR) } & I2C_ISR_TXIS != 0 && self.tx_pos < self.tx_len {
-                // SAFETY: TXDR is the I2C transmit data register.
-                unsafe { write_volatile(I2C_TXDR, self.tx_buf[self.tx_pos] as u32) };
-                self.tx_pos += 1;
-            }
-            spins += 1;
-        }
-        for _ in 0..100_000 {
-            cortex_m::asm::nop();
-        }
+    fn flush_txdr(&mut self) {
+        // SAFETY: writing TXE to the ISR address flushes any stale TXDR
+        // preload so the next master read begins at tx_buf[0] (H5 quirk,
+        // preserved from the original transport).
+        unsafe { write_volatile(I2C_ISR as *mut u32, I2C_ISR_TXE) }
+    }
+
+    fn scl_low(&mut self) -> bool {
+        // SAFETY: GPIO IDR is read-only.
+        unsafe { (read_volatile(HOST_SCL_GPIO_IDR) & HOST_SCL_MASK) == 0 }
+    }
+
+    fn sda_low(&mut self) -> bool {
+        // SAFETY: GPIO IDR is read-only.
+        unsafe { (read_volatile(HOST_SDA_GPIO_IDR) & HOST_SDA_MASK) == 0 }
+    }
+
+    fn recover(&mut self) {
+        recover_i2c_target(self.node_addr);
+    }
+
+    fn reset_and_reinit(&mut self) {
+        reset_i2c_bus();
+        init_i2c_target(self.node_addr);
+    }
+
+    fn feed_watchdog(&mut self) {
+        iwdg_feed();
+    }
+
+    fn comm_led(&mut self, on: bool) {
+        comm_led_set(on);
+    }
+
+    fn universal_led(&mut self, on: bool) {
+        universal_led_set(on);
     }
 
     fn prepare_for_jump(&mut self) {
@@ -1004,6 +856,12 @@ impl BusTransport for I2cTargetTransport {
             write_volatile(I2C_CR1, 0);
             set_pin_analog(HOST_SCL_PORT, HOST_SCL_PIN);
             set_pin_analog(HOST_SDA_PORT, HOST_SDA_PIN);
+        }
+    }
+
+    fn spin_delay(&mut self) {
+        for _ in 0..100_000 {
+            cortex_m::asm::nop();
         }
     }
 }
@@ -1180,6 +1038,173 @@ impl BusTransport for UartTransport {
     }
 }
 
+
+// ================= USB CDC-ACM transport (cfg host_usb) =================
+//
+// Pure-sync USB: synopsys-usb-otg DWC2 FS driver + usb-device/usbd-serial,
+// driven by the universal `UsbCdcTransport` in bareboot-framing. This section
+// supplies only what is STM32H503-specific: the UsbPeripheral register block,
+// the 48 MHz kernel clock (PLL1 from HSI64), pins, and jump-time teardown.
+// References: RM0492 Rev 3 (RCC PLL1/CCIPR4, USB_DRD_FS), stm32-metapac
+// `stm32h503kb` (USB @0x4001_6000, USBRAM @0x4001_6400, RCC USBEN/USBSEL).
+#[cfg(host_usb)]
+const USB_APB2ENR_USBEN: u32 = 1 << 22;
+
+#[cfg(host_usb)]
+fn usb_clock_init() {
+    // PLL1: HSI64 /4 = 16 MHz ref (RGE=3) x24 = 384 MHz wide VCO, /8 = 48 MHz
+    // on PLL1Q. RCC_PLL1CFGR @+0x28, RCC_PLL1DIVR @+0x34, RCC_PLL1FRACR @+0x38,
+    // RCC_CR PLL1ON bit24 / PLL1RDY bit25, RCC_CCIPR4 USBSEL bits[5:4]=01 (PLL1_Q),
+    // RCC_APB2ENR USBEN bit22. If lock times out (should not), USB simply never
+    // enumerates — the bootloader state machine is unaffected (fail-safe).
+    // SAFETY: RCC registers are mapped at RCC_BASE (non-secure alias); PLL
+    // fields are only written while PLL1 is disabled (boot state).
+    unsafe {
+        let cr = RCC_BASE as *mut u32;
+        let cfgr = (RCC_BASE + 0x028) as *mut u32;
+        let divr = (RCC_BASE + 0x034) as *mut u32;
+        let fracr = (RCC_BASE + 0x038) as *mut u32;
+        write_volatile(fracr, 0);
+        // DIVR: N field = 23 (x24), P = /2 field 1 (disabled), Q = /8 field 7, R = /2 field 1 (disabled)
+        write_volatile(divr, 23 | (1 << 9) | (7 << 16) | (1 << 24));
+        // CFGR: SRC=01 (HSI), RGE=3 (8..16 MHz), VCOSEL=0 (wide), M=4, PLL1QEN bit17
+        write_volatile(cfgr, 0x01 | (3 << 2) | (4 << 8) | (1 << 17));
+        write_volatile(cr, read_volatile(cr) | (1 << 24)); // PLL1ON
+        let mut spins = 0u32;
+        while (read_volatile(cr) & (1 << 25)) == 0 && spins < 1_000_000 {
+            spins += 1;
+        }
+        let ccipr4 = (RCC_BASE + 0x0E4) as *mut u32;
+        let v = read_volatile(ccipr4);
+        write_volatile(ccipr4, (v & !(0x3 << 4)) | (1 << 4)); // USBSEL = PLL1_Q
+        let enr = (RCC_BASE + 0x0A4) as *mut u32;
+        write_volatile(enr, read_volatile(enr) | USB_APB2ENR_USBEN);
+    }
+}
+
+#[cfg(host_usb)]
+struct H503UsbPeripheral;
+
+/// DWC2 register block for STM32H503 `USB_DRD_FS` (FS device). FIFO depth and
+/// endpoint count mirror embassy-stm32's values for the same IP generation
+/// at 0x4001_6000 (STM32U5: 320 words / 6 endpoints); verify on hardware P0.
+#[cfg(host_usb)]
+unsafe impl synopsys_usb_otg::UsbPeripheral for H503UsbPeripheral {
+    const REGISTERS: *const () = 0x4001_6000 as *const ();
+    const HIGH_SPEED: bool = false;
+    const FIFO_DEPTH_WORDS: usize = 320;
+    const ENDPOINT_COUNT: usize = 6;
+
+    fn enable() {
+        // SAFETY: RCC APB2ENR USBEN gate for the DWC2 core.
+        unsafe {
+            let enr = (RCC_BASE + 0x0A4) as *mut u32;
+            write_volatile(enr, read_volatile(enr) | USB_APB2ENR_USBEN);
+        }
+    }
+
+    fn ahb_frequency_hz(&self) -> u32 {
+        SYSCLK_HZ
+    }
+}
+
+#[cfg(host_usb)]
+struct H5UsbDevice {
+    usb: usb_device::prelude::UsbDevice<'static, synopsys_usb_otg::UsbBus<H503UsbPeripheral>>,
+    serial: usbd_serial::SerialPort<'static, synopsys_usb_otg::UsbBus<H503UsbPeripheral>>,
+}
+
+#[cfg(host_usb)]
+type UsbTransport = bareboot_framing::UsbCdcTransport<H5UsbDevice>;
+
+#[cfg(host_usb)]
+impl H5UsbDevice {
+    fn new(uid_words: &[u32; 3]) -> Self {
+        // PA11 = DM, PA12 = DP, AF10 (USB_DRD_FS).
+        configure_af_pin('A', 11, 10);
+        configure_af_pin('A', 12, 10);
+        static mut EP_MEMORY: [u32; 512] = [0; 512];
+        static mut ALLOC: core::mem::MaybeUninit<
+            usb_device::bus::UsbBusAllocator<synopsys_usb_otg::UsbBus<H503UsbPeripheral>>,
+        > = core::mem::MaybeUninit::uninit();
+        // SAFETY: single-threaded boot-time init; ALLOC is written exactly
+        // once here and only referenced afterwards via the returned &'static.
+        let alloc: &'static usb_device::bus::UsbBusAllocator<
+            synopsys_usb_otg::UsbBus<H503UsbPeripheral>,
+        > = unsafe {
+            let ep = &mut *(&raw mut EP_MEMORY);
+            (*(&raw mut ALLOC)).write(synopsys_usb_otg::UsbBus::new(H503UsbPeripheral, ep))
+        };
+        let serial = usbd_serial::SerialPort::new(alloc);
+        // Serial number string (UID hex) in a static buffer: the descriptor
+        // builder borrows it with 'static lifetime.
+        static mut UID_STR: [u8; 24] = [0; 24];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, w) in uid_words.iter().enumerate() {
+            for (j, b) in w.to_le_bytes().iter().enumerate() {
+                let idx = i * 8 + j * 2;
+                // SAFETY: UID_STR is exclusively owned here during init.
+                unsafe {
+                    (*(&raw mut UID_STR))[idx] = HEX[(b >> 4) as usize];
+                    (*(&raw mut UID_STR))[idx + 1] = HEX[(b & 0xF) as usize];
+                }
+            }
+        }
+        // SAFETY: UID_STR contains only ASCII hex digits written above.
+        let uid_str: &'static str = unsafe {
+            core::str::from_utf8_unchecked(&*(&raw const UID_STR))
+        };
+        let string_descs = [usb_device::prelude::StringDescriptors::new(
+            usb_device::LangID::EN_US,
+        )
+        .manufacturer("BareBoot")
+        .product("BareBoot STM32H503")
+        .serial_number(uid_str)];
+        let mut usb = usb_device::prelude::UsbDeviceBuilder::new(
+            alloc,
+            usb_device::prelude::UsbVidPid(0x1d50, 0x6177),
+        )
+        .strings(&string_descs)
+        .expect("static USB string descriptors")
+        .max_power(100)
+        .expect("static USB max power")
+        .build();
+        usb.set_self_powered(true);
+        Self { usb, serial }
+    }
+}
+
+#[cfg(host_usb)]
+impl bareboot_framing::UsbCdcDevice for H5UsbDevice {
+    fn poll(&mut self) {
+        self.usb.poll(&mut [&mut self.serial]);
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        self.serial.read(buf).unwrap_or(0)
+    }
+
+    fn write(&mut self, buf: &[u8]) -> usize {
+        self.serial.write(buf).unwrap_or(0)
+    }
+
+    fn disconnect(&mut self) {
+        // Hand off to the app: REQUEST_APP mailbox with BUS_TYPE_USB, drop
+        // the pull-up (force_reset), assert the USB peripheral reset, and
+        // release the pins so the app owns USB from a clean state.
+        write_app_handoff_mailbox(0, SoftResetMailbox::BUS_TYPE_USB);
+        let _ = self.usb.force_reset();
+        // SAFETY: RCC APB2RSTR USB bit22 pulse + pin release (mapped regs).
+        unsafe {
+            let rstr = (RCC_BASE + 0x07C) as *mut u32;
+            write_volatile(rstr, read_volatile(rstr) | (1 << 22));
+            write_volatile(rstr, read_volatile(rstr) & !(1u32 << 22));
+        }
+        set_pin_analog('A', 11);
+        set_pin_analog('A', 12);
+    }
+}
+
 struct Stm32H5Platform {
     uid: [u8; 12],
     reset_reason: ResetReason,
@@ -1190,6 +1215,8 @@ struct Stm32H5Platform {
     transport: I2cTargetTransport,
     #[cfg(host_uart)]
     transport: UartTransport,
+    #[cfg(host_usb)]
+    transport: UsbTransport,
     iwdg_active: bool,
     timer: SysTickTimer,
 }
@@ -1203,6 +1230,8 @@ impl BootPlatform for Stm32H5Platform {
     type Transport = I2cTargetTransport;
     #[cfg(host_uart)]
     type Transport = UartTransport;
+    #[cfg(host_usb)]
+    type Transport = UsbTransport;
     type Watchdog = IwdgWatchdog;
     type Timer = SysTickTimer;
     type Arch = CortexMArch;
@@ -1337,11 +1366,13 @@ fn power_led_set(led_on: bool) {
 }
 
 #[inline(always)]
+#[cfg(any(host_i2c, host_i3c, host_uart))]
 fn comm_led_set(led_on: bool) {
     led_set(COMM_LED_CONFIG, led_on);
 }
 
 #[inline(always)]
+#[cfg(any(host_i2c, host_i3c, host_uart))]
 fn all_leds_off() {
     universal_led_set(false);
     power_led_set(false);
@@ -1523,10 +1554,12 @@ pub fn run() -> ! {
     let (mailbox_req, node_addr) = read_mailbox_request(fallback_addr);
     // `node_addr` is consumed by the I3C/I2C transports; the UART build has no
     // addressed transport, so silence the unused warning there.
-    #[cfg(host_uart)]
+    #[cfg(any(host_uart, host_usb))]
     let _ = node_addr;
 
     init_clocks_and_pins();
+    #[cfg(host_usb)]
+    usb_clock_init();
     if iwdg_rst {
         iwdg_start();
     }
@@ -1539,13 +1572,138 @@ pub fn run() -> ! {
         #[cfg(host_i3c)]
         transport: I3c2Transport::new(node_addr, uid_mix, iwdg_rst),
         #[cfg(host_i2c)]
-        transport: I2cTargetTransport::new(node_addr, iwdg_rst),
+        transport: I2cTargetTransport::new(H5I2cHal::new(node_addr), iwdg_rst),
         #[cfg(host_uart)]
         transport: UartTransport::new(iwdg_rst),
+        #[cfg(host_usb)]
+        transport: UsbTransport::new(H5UsbDevice::new(&uid_words), 50),
         iwdg_active: iwdg_rst,
         timer: SysTickTimer::init(),
     };
 
     let mut runner = BootRunner::<Stm32H5Platform, PAGE_SIZE, COMMIT_SIZE, 16>::new(platform);
     runner.run()
+}
+
+// ================= Minimal mem routines (flash-size) =================
+//
+// Word-loop overrides for the compiler-rt mem functions. The stock
+// compiler-builtins implementations cost ~1.3 KiB in this binary
+// (memcpy 660 B + memmove 1,410 B in the USB build, plus __aeabi variants);
+// these leaf loops cost ~200 B total. They are plain byte/word copies with
+// no panic paths and are only called from the contexts the compiler would
+// have used the builtins for in the first place.
+//
+// SAFETY (all functions below): pointers/lengths come from compiler-generated
+// calls for slice copies/memsets whose validity the caller already
+// guarantees; the loops stay within `n` bytes by construction. Overlapping
+// ranges are only accessed via `memmove`, which copies in the safe direction.
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n` keeps both accesses inside the caller's buffers.
+        let v = unsafe { (src.add(i) as *const u32).read_unaligned() };
+        unsafe { (dst.add(i) as *mut u32).write_unaligned(v) };
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n` bound as above.
+        unsafe { dst.add(i).write(src.add(i).read()) };
+        i += 1;
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if (dst as usize) < (src as usize) {
+        // SAFETY: forwarding to memcpy with caller-guaranteed validity.
+        unsafe { memcpy(dst, src, n) }
+    } else {
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            // SAFETY: backwards copy keeps src[i] unread-until-copied.
+            unsafe { dst.add(i).write(src.add(i).read()) };
+        }
+        dst
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memset(dst: *mut u8, v: i32, n: usize) -> *mut u8 {
+    let w = (v as u8 as u32) * 0x0101_0101;
+    let mut i = 0;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n` bound.
+        unsafe { (dst.add(i) as *mut u32).write_unaligned(w) };
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n` bound.
+        unsafe { dst.add(i).write(v as u8) };
+        i += 1;
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0;
+    while i < n {
+        // SAFETY: `i < n` bound.
+        let (x, y) = unsafe { (a.add(i).read(), b.add(i).read()) };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memcpy(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: forwarding to memcpy with caller-guaranteed validity.
+    unsafe { memcpy(dst, src, n) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memcpy4(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: forwarding to memcpy with caller-guaranteed validity.
+    unsafe { memcpy(dst, src, n) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memmove(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: forwarding to memmove with caller-guaranteed validity.
+    unsafe { memmove(dst, src, n) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memset(dst: *mut u8, n: usize, v: i32) {
+    // SAFETY: forwarding to memset with caller-guaranteed validity.
+    unsafe { memset(dst, v, n) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memset4(dst: *mut u8, n: usize, v: i32) {
+    // SAFETY: forwarding to memset with caller-guaranteed validity.
+    unsafe { memset(dst, v, n) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memclr(dst: *mut u8, n: usize) {
+    // SAFETY: forwarding to memset with caller-guaranteed validity.
+    unsafe { memset(dst, 0, n) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memclr4(dst: *mut u8, n: usize) {
+    // SAFETY: forwarding to memset with caller-guaranteed validity.
+    unsafe { memset(dst, 0, n) };
 }

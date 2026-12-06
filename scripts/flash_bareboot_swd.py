@@ -18,7 +18,10 @@ import subprocess
 from pathlib import Path
 
 DEFAULT_PROBE_PATH = "/dev/hidraw5"
-DEFAULT_BAREBOOT_BIN = "/home/sun/Filelink/Firmwares/bareBoot/artifacts/bareboot-stm32h503-i3c-i2c.bin"
+DEFAULT_BAREBOOT_BIN = str(
+    Path(__file__).resolve().parents[1]
+    / "targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c.bin"
+)
 
 parser = argparse.ArgumentParser(description="Flash BareBoot into STM32H503 Sector 0 via AgentLA SWD.")
 parser.add_argument("--bin", dest="bin_path", default=DEFAULT_BAREBOOT_BIN, help="Path to BareBoot .bin image")

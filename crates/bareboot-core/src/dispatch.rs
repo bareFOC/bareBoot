@@ -119,6 +119,7 @@ where
             ack_payload[4..10].copy_from_slice(&uid[..6]);
             encode_ack(responses::ACK, &ack_payload, output)
         }
+        #[cfg(feature = "bareboot-diag")]
         commands::DIAG => {
             // Read commit record (commit_base = app_end) + compute FULL app CRC32.
             let commit_base = writer.config().app_end;
