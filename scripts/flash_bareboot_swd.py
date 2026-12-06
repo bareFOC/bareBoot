@@ -173,7 +173,7 @@ def send_cmd(cmd_bytes, retries=3):
             return probe.read(64)
     raise TimeoutError(f"CMSIS-DAP HID read timeout for cmd 0x{cmd_bytes[0]:02X}")
 
-def transfer(transfers, max_retries=10):
+def transfer(transfers, max_retries=50):
     payload = bytearray([0x05, 0x00, len(transfers)])
     for r_b, d in transfers:
         payload.append(r_b)
@@ -185,7 +185,7 @@ def transfer(transfers, max_retries=10):
             return resp
         # Clear DP abort / sticky error flags
         send_cmd(bytes([0x05, 0x00, 0x01, 0x00, 0x1E, 0x00, 0x00, 0x00]))
-        time.sleep(0.001)
+        time.sleep(0.005)
     raise RuntimeError(f"DAP_Transfer failed after {max_retries} attempts: count={resp[1]} ack=0x{resp[2]:02X}")
 
 def read_mem(addr):
@@ -241,15 +241,16 @@ print("DAP_Seq:", send_cmd(bytes([0x12, 224]) + bytes(seq))[:4].hex())
 
 # Configure transfer with 8 idle cycles
 print("DAP_Cfg:", send_cmd(bytes([0x04, 0x08, 0x64, 0x00, 0x00, 0x00]))[:4].hex())
+time.sleep(0.05)  # settle the marginal post-connect SWD PIO
+
+# Power up the DP BEFORE the first DPIDR read (H503 secure DP needs it ready).
+transfer([(0x00, 0x0000001E)])  # DP_ABORT = 0x1E
+transfer([(0x04, 0x50000000)])  # DP_CTRLSTAT = 0x50000000 (power up DP + core)
+time.sleep(0.01)
 
 resp = transfer([(0x02, None)])
 dpidr = int.from_bytes(resp[3:7], 'little')
 print(f"[*] Target DPIDR: 0x{dpidr:08X}")
-
-# Clear abort and power up debug system/core
-transfer([(0x00, 0x0000001E)]) # DP_ABORT = 0x1E
-transfer([(0x04, 0x50000000)]) # DP_CTRLSTAT = 0x50000000
-time.sleep(0.01)
 
 # Check DP_CTRLSTAT
 resp = transfer([(0x06, None)])
