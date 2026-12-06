@@ -260,8 +260,14 @@ fn iwdg_start() {
     unsafe {
         write_volatile(IWDG_KR, 0xCCCC);
         write_volatile(IWDG_KR, 0x5555);
-        write_volatile(IWDG_PR, 3); // /32 -> ~1 kHz
-        write_volatile(IWDG_RLR, 2000); // ~2.0 s timeout
+        write_volatile(IWDG_PR, 4); // /64 -> ~500 Hz
+        // ~8.2 s timeout ((4095+1)*64/32kHz): matches the BareFOC app-side
+        // expectation (bareFOC/src/hal.rs iwdg_init ~8 s). The app inherits
+        // this running watchdog at jump and must reach its first feed within
+        // the window — 2 s proved too short for app startup on hardware
+        // (watchdog reset loop instead of booting), 8 s bounds real hangs
+        // while allowing sensor/flash init to complete.
+        write_volatile(IWDG_RLR, 0x0FFF);
         while read_volatile(IWDG_SR) & 0x03 != 0 {}
         write_volatile(IWDG_KR, 0xAAAA);
     }
