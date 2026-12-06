@@ -2,7 +2,11 @@
 """
 flash_bareboot_swd.py
 
-Flashes BareBoot (artifacts/bareboot-stm32h503-i3c-i2c.bin) into STM32H503 Sector 0
+LEGACY — superseded by scripts/flash_stm32h503_pyocd.py (pyOCD/WCH-LinkE,
+halted-core; supports the same --addr BBADDR01 patching). Kept for reference
+and for AgentLA-hidraw setups only.
+
+Flashes BareBoot into STM32H503 Sector 0
 via native CMSIS-DAP over SWD (/dev/hidraw5) using an in-RAM execution stub.
 
 Use --addr 0xNN to patch the magic-tagged `BBADDR01` flash slot in the .bin

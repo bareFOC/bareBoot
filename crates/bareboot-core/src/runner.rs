@@ -3,7 +3,6 @@ use crate::dispatch::dispatch_one;
 use crate::hal::{ArchBoot, BootPlatform, BusTransport, FlashRegion, PollEvent, ResetReason, TickTimer};
 use crate::writer::{PagedWriter, WatchdogFeed};
 use crate::{crc32_update, BootConfig, BootLoopGuard, CoreError, FlashTarget};
-use bareboot_protocol::responses;
 
 /// Publish the BareBoot -> BareFOC static-address handoff in the cross-reset
 /// `SoftResetMailbox` just before `RunnerAction::JumpToApp`.
@@ -50,6 +49,7 @@ impl WatchdogFeed for NoopWatchdog {
 }
 
 /// Validate an application vector table using architecture-specific PC checks (`ArchBoot::is_valid_pc`).
+#[inline(never)]
 pub fn validate_app_vector_with_arch<A: ArchBoot>(
     sp: u32,
     pc: u32,
@@ -84,6 +84,7 @@ pub fn validate_app_vector_with_arch<A: ArchBoot>(
 }
 
 /// Validate an application vector table stored in `flash` using `ArchBoot`.
+#[inline(never)]
 pub fn validate_app_vector_from_flash<F: FlashRegion, A: ArchBoot>(
     flash: &mut F,
     ram_start: u32,
@@ -248,6 +249,7 @@ pub enum BootStatus {
 
 /// Compute whether the status LED should be illuminated at `ms` milliseconds
 /// for the given `BootStatus`.
+#[cfg(feature = "led-patterns")]
 pub const fn compute_led_on(status: BootStatus, ms: u32) -> bool {
     let phase = ms % 1000;
     match status {
@@ -259,6 +261,13 @@ pub const fn compute_led_on(status: BootStatus, ms: u32) -> bool {
             phase < 80 || (phase >= 160 && phase < 240) || (phase >= 320 && phase < 400)
         }
     }
+}
+
+/// LED patterns compiled out (size-constrained builds): status LED stays off.
+#[cfg(not(feature = "led-patterns"))]
+pub const fn compute_led_on(status: BootStatus, ms: u32) -> bool {
+    let _ = (status, ms);
+    false
 }
 
 /// Generic, zero-heap, monomorphized bootloader state machine.
@@ -273,6 +282,8 @@ pub struct BootRunner<
     watchdog: P::Watchdog,
     timer: P::Timer,
     config: BootConfig,
+    ram_start: u32,
+    ram_end: u32,
     boot_window_ms: u32,
     idle_timeout_ms: Option<u32>,
     boot_loop_guard_addr: Option<usize>,
@@ -322,14 +333,21 @@ impl<
             journal.init(&mut CommitRegionAdapter(&mut commit_flash)),
             Ok(CommitState::Valid)
         );
+        // Boot-time full-app CRC re-verify is part of the extended integrity
+        // checks (bareboot-diag): size-constrained builds (USB) rely on the
+        // write-time CRC tracking in PagedWriter::flush_page + journal state.
+        #[cfg(feature = "bareboot-diag")]
+        let crc_ok = verify_app_crc32(
+            &mut app_flash,
+            &mut watchdog,
+            journal.app_len(),
+            journal.app_crc32(),
+        );
+        #[cfg(not(feature = "bareboot-diag"))]
+        let crc_ok = true;
         let app_integrity_ok = commit_valid
             && validate_app_vector_from_flash::<P::Flash, P::Arch>(&mut app_flash, ram_start, ram_end)
-            && verify_app_crc32(
-                &mut app_flash,
-                &mut watchdog,
-                journal.app_len(),
-                journal.app_crc32(),
-            );
+            && crc_ok;
 
         let boot_window_active = !mailbox_req && !boot_loop_trapped && app_integrity_ok;
         let target = RegionCommitTarget {
@@ -346,6 +364,8 @@ impl<
             watchdog,
             timer,
             config,
+            ram_start,
+            ram_end,
             boot_window_ms,
             idle_timeout_ms,
             boot_loop_guard_addr,
@@ -362,9 +382,12 @@ impl<
             rx_buf: [0u8; 256],
             tx_buf: [0u8; 256],
         };
-        let initial_led = compute_led_on(runner.status(), 0);
-        runner.led_on = initial_led;
-        runner.timer.on_heartbeat(initial_led);
+        #[cfg(feature = "led-patterns")]
+        {
+            let initial_led = compute_led_on(runner.status(), 0);
+            runner.led_on = initial_led;
+            runner.timer.on_heartbeat(initial_led);
+        }
         runner
     }
 
@@ -383,10 +406,13 @@ impl<
     }
 
     fn sync_led(&mut self) {
-        let next_led = compute_led_on(self.status(), self.ms_elapsed);
-        if next_led != self.led_on {
-            self.led_on = next_led;
-            self.timer.on_heartbeat(next_led);
+        #[cfg(feature = "led-patterns")]
+        {
+            let next_led = compute_led_on(self.status(), self.ms_elapsed);
+            if next_led != self.led_on {
+                self.led_on = next_led;
+                self.timer.on_heartbeat(next_led);
+            }
         }
     }
 
@@ -408,6 +434,49 @@ impl<
 
     pub fn transport_mut(&mut self) -> &mut P::Transport {
         &mut self.transport
+    }
+
+    /// Validate the just-written app's vector table before COMPLETE commits
+    /// it and jumps to it. Flushes the writer's buffered page first so flash
+    /// reads see the new image. With no blocks written this session, defers
+    /// to the boot-time integrity verdict (existing-app COMPLETE path).
+    #[inline(never)]
+    fn completed_app_is_valid(&mut self) -> bool {
+        if self.writer.finish().is_err() {
+            return false;
+        }
+        if self.writer.written_len() == 0 {
+            return self.app_integrity_ok;
+        }
+        let mut vec = [0u8; 8];
+        if self
+            .writer
+            .read_bytes(self.config.app_base, &mut vec)
+            .is_err()
+        {
+            return false;
+        }
+        let sp = u32::from_le_bytes([vec[0], vec[1], vec[2], vec[3]]);
+        let pc = u32::from_le_bytes([vec[4], vec[5], vec[6], vec[7]]);
+        let entry_addr = pc & !1;
+        if entry_addr < self.config.app_base
+            || entry_addr.saturating_add(4) > self.config.app_end
+        {
+            return false;
+        }
+        let mut op = [0u8; 4];
+        if self.writer.read_bytes(entry_addr, &mut op).is_err() {
+            return false;
+        }
+        validate_app_vector_with_arch::<P::Arch>(
+            sp,
+            pc,
+            self.ram_start,
+            self.ram_end,
+            self.config.app_base,
+            self.config.app_end,
+            &op,
+        )
     }
 
     pub fn step(&mut self) -> RunnerAction {
@@ -493,33 +562,54 @@ impl<
                     } else if cmd_byte == bareboot_protocol::commands::CONNECT {
                         self.flash_error = false;
                     }
-                    let resp_len = match dispatch_one(
-                        &mut self.writer,
-                        &self.rx_buf[..rx_len],
-                        &mut self.tx_buf,
-                    ) {
-                        Ok(len) => {
-                            if len > 0 {
-                                if let bareboot_protocol::FrameParse::Complete { command, .. } =
-                                    bareboot_protocol::scan(&self.tx_buf[..len])
-                                {
-                                    if command == responses::COMMAND_ERROR
-                                        || command == responses::NACK
+                    // Lockout hardening: never commit+jump to an app whose
+                    // vector table would wedge the CPU (bad SP/PC). Flush the
+                    // buffered page first so flash reads see the new image,
+                    // validate arch-specifically, and reject with
+                    // COMMAND_ERROR (session reset so the host can retry from
+                    // block 0) while staying in the bootloader listening.
+                    let resp_len = if cmd_byte == bareboot_protocol::commands::COMPLETE
+                        && !self.completed_app_is_valid()
+                    {
+                        self.writer.reset_session();
+                        self.flash_error = true;
+                        bareboot_protocol::encode_frame(
+                            bareboot_protocol::responses::COMMAND_ERROR,
+                            &[],
+                            &mut self.tx_buf,
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        match dispatch_one(
+                            &mut self.writer,
+                            &self.rx_buf[..rx_len],
+                            &mut self.tx_buf,
+                        ) {
+                            Ok(len) => {
+                                if len > 0 {
+                                    if let bareboot_protocol::FrameParse::Complete {
+                                        command,
+                                        ..
+                                    } = bareboot_protocol::scan(&self.tx_buf[..len])
                                     {
-                                        self.flash_error = true;
+                                        if command == bareboot_protocol::responses::COMMAND_ERROR
+                                            || command == bareboot_protocol::responses::NACK
+                                        {
+                                            self.flash_error = true;
+                                        }
                                     }
                                 }
+                                len
                             }
-                            len
-                        }
-                        Err(_) => {
-                            self.flash_error = true;
-                            bareboot_protocol::encode_frame(
-                                responses::NACK,
-                                &[],
-                                &mut self.tx_buf,
-                            )
-                            .unwrap_or(0)
+                            Err(_) => {
+                                self.flash_error = true;
+                                bareboot_protocol::encode_frame(
+                                    bareboot_protocol::responses::NACK,
+                                    &[],
+                                    &mut self.tx_buf,
+                                )
+                                .unwrap_or(0)
+                            }
                         }
                     };
                     if resp_len > 0 {
@@ -998,6 +1088,135 @@ mod tests {
         assert_eq!(runner.step(), RunnerAction::Continue); // RX_EOF
         assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE)); // COMPLETE
         assert_eq!(runner.transport().tx_count, 4);
+    }
+
+    #[test]
+    fn complete_rejects_bad_vector_app_and_stays_listening() {
+        // Page with SP=0: jumping to it would wedge the CPU (lockout). The
+        // bootloader must reject COMPLETE, stay listening, and allow a
+        // corrected retry in the same session.
+        let mk_frame = |transport: &mut MockTransport, cmd: u8, payload: &[u8]| {
+            let mut fbuf = [0u8; 192];
+            let n = encode_frame(cmd, payload, &mut fbuf).unwrap();
+            transport.push_rx(&fbuf[..n]);
+        };
+        let mut bad_page = [0x5Au8; PAGE];
+        bad_page[0..4].copy_from_slice(&0u32.to_le_bytes()); // SP = 0 (invalid)
+        bad_page[4..8].copy_from_slice(&(APP_BASE + 0x11).to_le_bytes());
+        bad_page[0x10..0x14].copy_from_slice(&[0x80, 0xB5, 0x00, 0xAF]);
+        let mut good_page = [0x5Au8; PAGE];
+        good_page[0..4].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        good_page[4..8].copy_from_slice(&(APP_BASE + 0x11).to_le_bytes());
+        good_page[0x10..0x14].copy_from_slice(&[0x80, 0xB5, 0x00, 0xAF]);
+
+        let mut block_payload = |page: &[u8; PAGE]| -> [u8; 68] {
+            let mut p = [0u8; 68];
+            p[0..4].copy_from_slice(&APP_BASE.to_le_bytes());
+            p[4..].copy_from_slice(page);
+            p
+        };
+
+        let mut transport = MockTransport::new();
+        mk_frame(&mut transport, commands::CONNECT, &[]);
+        mk_frame(&mut transport, commands::RX_BLOCK, &block_payload(&bad_page));
+        mk_frame(&mut transport, commands::RX_EOF, &[]);
+        mk_frame(&mut transport, commands::COMPLETE, &[]);
+        mk_frame(&mut transport, commands::RX_BLOCK, &block_payload(&good_page));
+        mk_frame(&mut transport, commands::RX_EOF, &[]);
+        mk_frame(&mut transport, commands::COMPLETE, &[]);
+
+        let platform = MockPlatform {
+            app_flash: MockMemFlash::new(APP_BASE, APP_SIZE),
+            commit_flash: MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE),
+            transport,
+            timer: MockTimer { ticks_available: 0 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: None,
+            mailbox_addr: None,
+            boot_window_ms: 1500,
+            idle_timeout_ms: None,
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+
+        assert_eq!(runner.step(), RunnerAction::Continue); // CONNECT
+        assert_eq!(runner.step(), RunnerAction::Continue); // RX_BLOCK (bad)
+        assert_eq!(runner.step(), RunnerAction::Continue); // RX_EOF
+        // COMPLETE rejected: no jump, not completed, COMMAND_ERROR sent.
+        assert_eq!(runner.step(), RunnerAction::Continue);
+        assert!(!runner.writer.is_completed());
+        let last = runner.transport().tx_count - 1;
+        let last_len = runner.transport().tx_lens[last];
+        match bareboot_protocol::scan(&runner.transport().tx_frames[last][..last_len]) {
+            bareboot_protocol::FrameParse::Complete { command, .. } => {
+                assert_eq!(command, bareboot_protocol::responses::COMMAND_ERROR);
+            }
+            _ => panic!("expected COMMAND_ERROR frame"),
+        }
+        // Corrected retry in the same session succeeds and jumps.
+        assert_eq!(runner.step(), RunnerAction::Continue); // RX_BLOCK (good)
+        assert_eq!(runner.step(), RunnerAction::Continue); // RX_EOF
+        assert_eq!(runner.step(), RunnerAction::JumpToApp(APP_BASE));
+    }
+
+    #[test]
+    fn double_complete_is_idempotent_single_valid_record() {
+        let mut page = [0x5Au8; PAGE];
+        page[0..4].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        page[4..8].copy_from_slice(&(APP_BASE + 0x11).to_le_bytes());
+        page[0x10..0x14].copy_from_slice(&[0x80, 0xB5, 0x00, 0xAF]);
+
+        let mut transport = MockTransport::new();
+        transport.stuck_tx_busy = true; // defer the post-COMPLETE jump
+        let mut payload = [0u8; 68];
+        payload[0..4].copy_from_slice(&APP_BASE.to_le_bytes());
+        payload[4..].copy_from_slice(&page);
+        for (cmd, p) in [
+            (commands::CONNECT, &[][..]),
+            (commands::RX_BLOCK, &payload[..]),
+            (commands::RX_EOF, &[][..]),
+            (commands::COMPLETE, &[][..]),
+            (commands::COMPLETE, &[][..]),
+        ] {
+            let mut fbuf = [0u8; 192];
+            let n = encode_frame(cmd, p, &mut fbuf).unwrap();
+            transport.push_rx(&fbuf[..n]);
+        }
+
+        let platform = MockPlatform {
+            app_flash: MockMemFlash::new(APP_BASE, APP_SIZE),
+            commit_flash: MockMemFlash::new(COMMIT_BASE, COMMIT_SIZE),
+            transport,
+            timer: MockTimer { ticks_available: 0 },
+            reset_reason: ResetReason::PowerOn,
+            guard_addr: None,
+            mailbox_addr: None,
+            boot_window_ms: 1500,
+            idle_timeout_ms: None,
+        };
+        let mut runner = BootRunner::<MockPlatform, PAGE, COMMIT_SIZE, 16>::new(platform);
+        for _ in 0..5 {
+            assert_eq!(runner.step(), RunnerAction::Continue);
+        }
+        assert!(runner.writer.is_completed());
+        // Exactly one VALID record: scan journal slots (16 B stride).
+        let mut valid_records = 0;
+        let mut off = 0u32;
+        loop {
+            let mut rec = [0u8; 16];
+            runner
+                .writer
+                .read_commit_bytes(COMMIT_BASE + off, &mut rec)
+                .unwrap();
+            if rec == [0xFF; 16] {
+                break;
+            }
+            if u32::from_le_bytes(rec[4..8].try_into().unwrap()) == crate::commit::STATE_VALID {
+                valid_records += 1;
+            }
+            off += 16;
+            assert!(off < 4096, "journal scan runaway");
+        }
+        assert_eq!(valid_records, 1);
     }
 
     #[test]

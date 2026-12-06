@@ -10,5 +10,6 @@ bareboot-protocol = { workspace = true }
 embedded-storage = { version = "0.3", default-features = false }
 
 [features]
-default = ["bareboot-diag"]
+default = ["bareboot-diag", "led-patterns"]
 bareboot-diag = []
+led-patterns = []

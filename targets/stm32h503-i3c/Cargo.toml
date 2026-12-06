@@ -35,8 +35,9 @@ synopsys-usb-otg = { version = "0.5", features = ["fs"], optional = true }
 [features]
 # DIAG (0x17) host-debug command: on by default (I2C/UART/I3C builds);
 # USB builds drop it to fit the 16 KiB slot (--no-default-features --features host-usb).
-default = ["diag"]
+default = ["diag", "led-patterns"]
 diag = ["bareboot-core/bareboot-diag"]
+led-patterns = ["bareboot-core/led-patterns"]
 host-usb = ["dep:usb-device", "dep:usbd-serial", "dep:synopsys-usb-otg"]
 
 [profile.release]

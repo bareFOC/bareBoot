@@ -104,7 +104,12 @@ where
             }
         }
         commands::COMPLETE => {
-            if writer.finish().is_err() || writer.commit_valid().is_err() {
+            if writer.finish().is_err() {
+                return encode_command_error(output);
+            }
+            // Idempotent: a repeated COMPLETE re-ACKs without appending a
+            // second VALID journal record (journal slots are finite).
+            if !writer.is_completed() && writer.commit_valid().is_err() {
                 return encode_command_error(output);
             }
             writer.set_completed();
@@ -112,6 +117,7 @@ where
             write_u32_le(&mut ack_payload, 0, commands::COMPLETE as u32);
             encode_ack(responses::ACK, &ack_payload, output)
         }
+        #[cfg(feature = "bareboot-diag")]
         commands::GET_CANBUS_ID => {
             let uid = writer.config().uid;
             let mut ack_payload = [0u8; 12];
@@ -121,12 +127,47 @@ where
         }
         #[cfg(feature = "bareboot-diag")]
         commands::DIAG => {
-            // Read commit record (commit_base = app_end) + compute FULL app CRC32.
+            // Read the LATEST commit record (commit_base = app_end) + compute
+            // FULL app CRC32. The journal appends records sequentially; scan
+            // like MonotonicCommitJournal::init (stop at erased/torn slot)
+            // instead of reporting slot 0 forever.
             let commit_base = writer.config().app_end;
-            let mut commit = [0u8; 16];
-            let _ = writer.read_commit_bytes(commit_base, &mut commit);
-            let w = |i: usize| u32::from_le_bytes([commit[i*4], commit[i*4+1], commit[i*4+2], commit[i*4+3]]);
-            let magic = w(0); let state = w(1); let app_len = w(2); let app_crc = w(3);
+            let (mut magic, mut state, mut app_len, mut app_crc) = (0u32, 0u32, 0u32, 0u32);
+            let mut off = 0u32;
+            loop {
+                let mut rec = [0u8; 16];
+                if writer.read_commit_bytes(commit_base + off, &mut rec).is_err() {
+                    break;
+                }
+                if rec == [0xFF; 16] {
+                    break;
+                }
+                let w = |i: usize| {
+                    u32::from_le_bytes([rec[i * 4], rec[i * 4 + 1], rec[i * 4 + 2], rec[i * 4 + 3]])
+                };
+                if w(0) != crate::commit::COMMIT_MAGIC {
+                    break;
+                }
+                match w(1) {
+                    crate::commit::STATE_VALID if w(2) > 0 && w(2) != crate::commit::STATE_ERASED => {
+                        magic = w(0);
+                        state = w(1);
+                        app_len = w(2);
+                        app_crc = w(3);
+                    }
+                    crate::commit::STATE_UPDATE_IN_PROGRESS => {
+                        magic = w(0);
+                        state = w(1);
+                        app_len = 0;
+                        app_crc = 0;
+                    }
+                    _ => break,
+                }
+                off += 16;
+                if off >= 8192 {
+                    break;
+                }
+            }
             let app_base = writer.config().app_base;
             let mut crc = 0xFFFF_FFFFu32;
             let mut buf = [0u8; 64];
@@ -138,7 +179,8 @@ where
                 off += chunk as u32;
             }
             let computed = !crc;
-            let mut p = [0u8; 25];
+            // Payload must be word-aligned for encode_frame (28 B: 25 B data + pad).
+            let mut p = [0u8; 28];
             write_u32_le(&mut p, 0, commands::DIAG as u32);
             write_u32_le(&mut p, 4, magic);
             write_u32_le(&mut p, 8, state);
@@ -146,7 +188,7 @@ where
             write_u32_le(&mut p, 16, app_crc);
             write_u32_le(&mut p, 20, computed);
             p[24] = (computed == app_crc) as u8;
-            encode_ack(responses::ACK, &p[..25], output)
+            encode_ack(responses::ACK, &p[..28], output)
         }
         _ => encode_command_error(output),
     }

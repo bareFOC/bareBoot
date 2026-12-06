@@ -1093,7 +1093,8 @@ unsafe impl synopsys_usb_otg::UsbPeripheral for H503UsbPeripheral {
     const REGISTERS: *const () = 0x4001_6000 as *const ();
     const HIGH_SPEED: bool = false;
     const FIFO_DEPTH_WORDS: usize = 320;
-    const ENDPOINT_COUNT: usize = 6;
+    // CDC needs EP0 + bulk IN + bulk OUT + interrupt IN = 4 endpoints.
+    const ENDPOINT_COUNT: usize = 4;
 
     fn enable() {
         // SAFETY: RCC APB2ENR USBEN gate for the DWC2 core.
@@ -1119,7 +1120,7 @@ type UsbTransport = bareboot_framing::UsbCdcTransport<H5UsbDevice>;
 
 #[cfg(host_usb)]
 impl H5UsbDevice {
-    fn new(uid_words: &[u32; 3]) -> Self {
+    fn new() -> Self {
         // PA11 = DM, PA12 = DP, AF10 (USB_DRD_FS).
         configure_af_pin('A', 11, 10);
         configure_af_pin('A', 12, 10);
@@ -1136,40 +1137,13 @@ impl H5UsbDevice {
             (*(&raw mut ALLOC)).write(synopsys_usb_otg::UsbBus::new(H503UsbPeripheral, ep))
         };
         let serial = usbd_serial::SerialPort::new(alloc);
-        // Serial number string (UID hex) in a static buffer: the descriptor
-        // builder borrows it with 'static lifetime.
-        static mut UID_STR: [u8; 24] = [0; 24];
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for (i, w) in uid_words.iter().enumerate() {
-            for (j, b) in w.to_le_bytes().iter().enumerate() {
-                let idx = i * 8 + j * 2;
-                // SAFETY: UID_STR is exclusively owned here during init.
-                unsafe {
-                    (*(&raw mut UID_STR))[idx] = HEX[(b >> 4) as usize];
-                    (*(&raw mut UID_STR))[idx + 1] = HEX[(b & 0xF) as usize];
-                }
-            }
-        }
-        // SAFETY: UID_STR contains only ASCII hex digits written above.
-        let uid_str: &'static str = unsafe {
-            core::str::from_utf8_unchecked(&*(&raw const UID_STR))
-        };
-        let string_descs = [usb_device::prelude::StringDescriptors::new(
-            usb_device::LangID::EN_US,
-        )
-        .manufacturer("BareBoot")
-        .product("BareBoot STM32H503")
-        .serial_number(uid_str)];
+        // NOTE: no string descriptors in v1 (builder runtime generation costs
+        // ~200 B flash); identity is via CONNECT payload / port path.
         let mut usb = usb_device::prelude::UsbDeviceBuilder::new(
             alloc,
             usb_device::prelude::UsbVidPid(0x1d50, 0x6177),
         )
-        .strings(&string_descs)
-        .expect("static USB string descriptors")
-        .max_power(100)
-        .expect("static USB max power")
         .build();
-        usb.set_self_powered(true);
         Self { usb, serial }
     }
 }
@@ -1193,15 +1167,12 @@ impl bareboot_framing::UsbCdcDevice for H5UsbDevice {
         // the pull-up (force_reset), assert the USB peripheral reset, and
         // release the pins so the app owns USB from a clean state.
         write_app_handoff_mailbox(0, SoftResetMailbox::BUS_TYPE_USB);
-        let _ = self.usb.force_reset();
         // SAFETY: RCC APB2RSTR USB bit22 pulse + pin release (mapped regs).
         unsafe {
             let rstr = (RCC_BASE + 0x07C) as *mut u32;
             write_volatile(rstr, read_volatile(rstr) | (1 << 22));
             write_volatile(rstr, read_volatile(rstr) & !(1u32 << 22));
         }
-        set_pin_analog('A', 11);
-        set_pin_analog('A', 12);
     }
 }
 
@@ -1526,7 +1497,6 @@ fn init_i3c2(static_addr: u8, uid_mix: u32) {
 pub fn run() -> ! {
     let rsr = unsafe { read_volatile(RCC_RSR) };
     unsafe { write_volatile(RCC_RSR, rsr | RSR_RMVF) };
-    let iwdg_rst = (rsr & RSR_IWDGRSTF) != 0;
     let reset_reason = if (rsr & (RSR_IWDGRSTF | RSR_WWDGRSTF)) != 0 {
         ResetReason::Watchdog
     } else if (rsr & RSR_SFTRSTF) != 0 {
@@ -1560,9 +1530,13 @@ pub fn run() -> ! {
     init_clocks_and_pins();
     #[cfg(host_usb)]
     usb_clock_init();
-    if iwdg_rst {
-        iwdg_start();
-    }
+    // Lockout hardening: ALWAYS start the IWDG (was: only after a watchdog
+    // reset already happened — a hung/corrupt app after plain power-on then
+    // never triggered a watchdog reset, so the boot-loop guard could not
+    // engage and the device stayed wedged on I2C). The app-side HAL expects
+    // the watchdog configured by the bootloader/BSP and feeds it in its
+    // runner loop (barefoc-hal Stm32Watchdog). Timeout ~2 s (see iwdg_start).
+    iwdg_start();
     ensure_sector0_wrp_and_bor();
 
     let platform = Stm32H5Platform {
@@ -1570,14 +1544,14 @@ pub fn run() -> ! {
         reset_reason,
         mailbox_req,
         #[cfg(host_i3c)]
-        transport: I3c2Transport::new(node_addr, uid_mix, iwdg_rst),
+        transport: I3c2Transport::new(node_addr, uid_mix, true),
         #[cfg(host_i2c)]
-        transport: I2cTargetTransport::new(H5I2cHal::new(node_addr), iwdg_rst),
+        transport: I2cTargetTransport::new(H5I2cHal::new(node_addr), true),
         #[cfg(host_uart)]
-        transport: UartTransport::new(iwdg_rst),
+        transport: UartTransport::new(true),
         #[cfg(host_usb)]
-        transport: UsbTransport::new(H5UsbDevice::new(&uid_words), 50),
-        iwdg_active: iwdg_rst,
+        transport: UsbTransport::new(H5UsbDevice::new(), 50),
+        iwdg_active: true,
         timer: SysTickTimer::init(),
     };
 
@@ -1594,10 +1568,21 @@ pub fn run() -> ! {
 // no panic paths and are only called from the contexts the compiler would
 // have used the builtins for in the first place.
 //
+// IMPORTANT (recursion trap): LLVM rewrites calls to `memcpy` into calls to
+// `__aeabi_memcpy4`. A naive wrapper `__aeabi_memcpy4 { memcpy(..) }` therefore
+// recurses infinitely (found by hardware step-trace, 2026-12-06: SP walked
+// below SRAM). Fix: the AEABI memcpy/memmove symbols are assembler *aliases*
+// of the single loop bodies, so any such rewrite lands in the loop itself.
+// `memmove` may safely call `memcpy` for the forward case (the alias points
+// at the loop body, which never calls back). memset needs real wrappers
+// (AEABI arg order differs: (dst, n, byte)) delegating to a private impl —
+// never to the public `memset` name, by the same trap.
+//
 // SAFETY (all functions below): pointers/lengths come from compiler-generated
 // calls for slice copies/memsets whose validity the caller already
 // guarantees; the loops stay within `n` bytes by construction. Overlapping
 // ranges are only accessed via `memmove`, which copies in the safe direction.
+#[inline(never)]
 #[unsafe(no_mangle)]
 #[allow(suspicious_runtime_symbol_definitions)]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
@@ -1616,11 +1601,13 @@ pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut 
     dst
 }
 
+#[inline(never)]
 #[unsafe(no_mangle)]
 #[allow(suspicious_runtime_symbol_definitions)]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if (dst as usize) < (src as usize) {
-        // SAFETY: forwarding to memcpy with caller-guaranteed validity.
+        // SAFETY: forwarding to memcpy with caller-guaranteed validity;
+        // forward copy is overlap-safe for dst < src.
         unsafe { memcpy(dst, src, n) }
     } else {
         let mut i = n;
@@ -1633,10 +1620,17 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut
     }
 }
 
-#[unsafe(no_mangle)]
-#[allow(suspicious_runtime_symbol_definitions)]
-pub unsafe extern "C" fn memset(dst: *mut u8, v: i32, n: usize) -> *mut u8 {
-    let w = (v as u8 as u32) * 0x0101_0101;
+// AEABI aliases: same bodies, zero wrapper cost (see recursion trap above).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".global __aeabi_memcpy\n.set __aeabi_memcpy, memcpy\n",
+    ".global __aeabi_memcpy4\n.set __aeabi_memcpy4, memcpy\n",
+    ".global __aeabi_memmove\n.set __aeabi_memmove, memmove\n",
+);
+
+#[inline(never)]
+unsafe fn memset_impl(dst: *mut u8, v: u8, n: usize) {
+    let w = (v as u32) * 0x0101_0101;
     let mut i = 0;
     while i + 4 <= n {
         // SAFETY: `i + 4 <= n` bound.
@@ -1645,9 +1639,16 @@ pub unsafe extern "C" fn memset(dst: *mut u8, v: i32, n: usize) -> *mut u8 {
     }
     while i < n {
         // SAFETY: `i < n` bound.
-        unsafe { dst.add(i).write(v as u8) };
+        unsafe { dst.add(i).write(v) };
         i += 1;
     }
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memset(dst: *mut u8, v: i32, n: usize) -> *mut u8 {
+    // SAFETY: forwarding to the impl with caller-guaranteed validity.
+    unsafe { memset_impl(dst, v as u8, n) };
     dst
 }
 
@@ -1667,43 +1668,25 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __aeabi_memcpy(dst: *mut u8, src: *const u8, n: usize) {
-    // SAFETY: forwarding to memcpy with caller-guaranteed validity.
-    unsafe { memcpy(dst, src, n) };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __aeabi_memcpy4(dst: *mut u8, src: *const u8, n: usize) {
-    // SAFETY: forwarding to memcpy with caller-guaranteed validity.
-    unsafe { memcpy(dst, src, n) };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __aeabi_memmove(dst: *mut u8, src: *const u8, n: usize) {
-    // SAFETY: forwarding to memmove with caller-guaranteed validity.
-    unsafe { memmove(dst, src, n) };
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __aeabi_memset(dst: *mut u8, n: usize, v: i32) {
-    // SAFETY: forwarding to memset with caller-guaranteed validity.
-    unsafe { memset(dst, v, n) };
+    // SAFETY: AEABI arg order (dst, n, byte) -> impl (dst, byte, n).
+    unsafe { memset_impl(dst, v as u8, n) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __aeabi_memset4(dst: *mut u8, n: usize, v: i32) {
-    // SAFETY: forwarding to memset with caller-guaranteed validity.
-    unsafe { memset(dst, v, n) };
+    // SAFETY: AEABI arg order (dst, n, byte) -> impl (dst, byte, n).
+    unsafe { memset_impl(dst, v as u8, n) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __aeabi_memclr(dst: *mut u8, n: usize) {
-    // SAFETY: forwarding to memset with caller-guaranteed validity.
-    unsafe { memset(dst, 0, n) };
+    // SAFETY: forwarding to the impl with caller-guaranteed validity.
+    unsafe { memset_impl(dst, 0, n) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __aeabi_memclr4(dst: *mut u8, n: usize) {
-    // SAFETY: forwarding to memset with caller-guaranteed validity.
-    unsafe { memset(dst, 0, n) };
+    // SAFETY: forwarding to the impl with caller-guaranteed validity.
+    unsafe { memset_impl(dst, 0, n) };
 }

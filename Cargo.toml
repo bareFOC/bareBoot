@@ -32,7 +32,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 bareboot-protocol = { path = "crates/bareboot-protocol" }
-bareboot-core = { path = "crates/bareboot-core" }
+bareboot-core = { path = "crates/bareboot-core", default-features = false }
 bareboot-arch-cortexm = { path = "crates/bareboot-arch-cortexm" }
 bareboot-arch-riscv = { path = "crates/bareboot-arch-riscv" }
 bareboot-engine = { path = "crates/bareboot-engine" }
