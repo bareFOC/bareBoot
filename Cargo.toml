@@ -8,8 +8,6 @@ members = [
     "crates/bareboot-framing",
     "crates/bareboot-engine",
     "host/bareboot-client",
-    "host/bareboot-cli",
-    "host/bareboot-tui",
 ]
 exclude = [
     "targets/rp2350-usb",
