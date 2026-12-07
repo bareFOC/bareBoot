@@ -67,7 +67,6 @@ bareBoot/
 ├── host/                    # Host-side flashing tools and scripts
 │   ├── bareboot-client      # Headless Katapult flashing client library
 │   ├── bareboot-cli         # Command-line flashing tool
-│   ├── bareboot-tui         # Interactive terminal cockpit for BareBoot
 │   └── scripts/             # Flashing automation and helper scripts (Python, Bash)
 ├── configs/                 # Target board definition configuration profiles (*.toml)
 ├── artifacts/               # Precompiled bootloader binaries and ELF images
@@ -97,7 +96,6 @@ cargo run -p bareboot-cli -- --firmware path/to/firmware.bin --serial /dev/ttyAC
 ### Host TUI Cockpit
 
 ```sh
-cargo run -p bareboot-tui
 ```
 
 Tabs: Bus, Config, Build, Flash (wizard), Profiles. Keys: `1-5` tabs, `n/p` wizard steps, `m/e/i/c` backend, `r` run, `w` save config, `l/s/d` profiles, `q` quit.
@@ -108,8 +106,7 @@ The standalone `bareboot-gui` application has been absorbed into the unified `ba
 
 - **Graphical Workbench**: Use `bareConfig` in the `bareFOC` repository for all graphical workflows across desktop, mobile, and web.
 - **Headless Engine**: `crates/bareboot-engine` and `host/bareboot-client` serve as the public, headless service layer powering `bareConfig`.
-- **Terminal Tools**: `bareboot-tui` and `bareboot-cli` remain available in `bareBoot` for terminal-based operations.
-- **Migration Documentation**: See [BareBoot Graphical Workbench Guide](docs/bareboot-gui.md) for details.
+- **Documentation**: See [barefoc.github.io/bareboot](https://barefoc.github.io/bareboot/) (Tools → GUI Workbench).
 
 ### Target Firmware (Embedded)
 
@@ -141,7 +138,7 @@ Flash profiles are stored under `./profiles/*.toml`.
 
 ## Documentation
 
-- [Handsfree App Updates](docs/handsfree-app-updates.md): Detection, software jump into bootloader, cross-reset RAM mailbox, and Katapult interoperability.
+- [BareBoot documentation](https://barefoc.github.io/bareboot/): handsfree entry, protocols, targets, and tools.
 
 ## License
 
