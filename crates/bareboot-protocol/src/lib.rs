@@ -1,55 +1,58 @@
 #![no_std]
 
+/// UART Multibus addressed-envelope protocol (uart-multibus-transport):
+/// envelope consts, the shared byte-fed parser, and channel-0 codecs.
+///
+/// The canonical implementation now lives in `bare-commons::multibus_wire`
+/// (extract-bare-commons); this module re-exports it so existing
+/// `bareboot_protocol::multibus::*` paths keep resolving to the same types,
+/// and adds back the Katapult-specific [`node_uid_from_uid`] derivation,
+/// which needs this crate's FastHash64.
+pub mod multibus {
+    pub use bare_commons::multibus_wire::*;
+
+    /// Derive the 64-bit discovery `node_uid` from a node's factory UID bytes.
+    /// Uses the same FastHash64 Katapult seed as the CAN UUID derivation so a
+    /// node's identity is stable across transports.
+    ///
+    /// Source: formerly `bareboot-protocol/src/multibus.rs`
+    /// (`node_uid_from_uid`), using `fasthash64` below.
+    pub fn node_uid_from_uid(uid: &[u8]) -> u64 {
+        crate::fasthash64(uid, crate::KATAPULT_UUID_SEED)
+    }
+}
+
+/// Zero-dependency foundation primitives (CRC, boot mailbox/traits,
+/// Multibus wire envelope), re-exported from `bare-commons`.
+///
+/// Source: `bare-commons` crate (`crc`, `boot`, `multibus_wire` modules);
+/// see `openspec/changes/extract-bare-commons/design.md`.
+pub use bare_commons::{boot, crc, multibus_wire};
+
 pub const HEADER: [u8; 2] = [0x01, 0x88];
 pub const TRAILER: [u8; 2] = [0x99, 0x03];
 pub const MAX_FRAME_BYTES: usize = 192;
 
-/// Signature identifying a Katapult/BareBoot-compatible bootloader ("CanBoot!").
-pub const BAREBOOT_MAGIC: u64 = 0x2174_6f6f_426e_6143;
-
-/// Magic token placed in SRAM mailbox to request staying in the bootloader indefinitely.
-pub const REQUEST_BOOTLOADER: u64 = 0x5984_E3FA_6CA1_589B;
-
-/// Katapult compatibility alias for REQUEST_BOOTLOADER.
-pub const REQUEST_CANBOOT: u64 = 0x5984_E3FA_6CA1_589B;
-
-/// Magic token placed in SRAM mailbox when application requests application launch or normal boot ("FISHAPP1").
-pub const REQUEST_APP: u64 = 0x4649_5348_4150_5031;
-
-/// Magic token placed in SRAM mailbox when bootloader jumps to user application.
-pub const REQUEST_START_APP: u64 = 0x7b06_ec45_a9a8_243d;
+/// Boot magic tokens and mailbox constants, canonical in
+/// `bare_commons::boot` and re-exported here so existing
+/// `bareboot_protocol::REQUEST_*` paths keep working.
+///
+/// Source: `bare-commons/src/boot.rs` (formerly this file).
+pub use bare_commons::boot::{
+    BAREBOOT_MAGIC, CAN_ADMIN_REBOOT_ID, CAN_CMD_REBOOT, I2C_CMD_ENTER_BOOTLOADER, REQUEST_APP,
+    REQUEST_BOOTLOADER, REQUEST_CANBOOT, REQUEST_START_APP, SERIAL_BL_REQ,
+    SOFT_RESET_MAILBOX_ADDR, SoftResetMailbox,
+};
 
 /// Seed used by Katapult flashtool for 6-byte CAN UUID derivation from silicon UID.
 pub const KATAPULT_UUID_SEED: u64 = 0xA162_31A7;
 
-/// Soft-reset RAM mailbox base address on STM32H503.
-pub const SOFT_RESET_MAILBOX_ADDR: usize = 0x2000_7FE0;
-
-/// In-band UART string to trigger handsfree entry into bootloader.
-pub const SERIAL_BL_REQ: &[u8] = b"~ \x1c Request Serial Bootloader!! ~";
-
-/// 1-byte command sent over I2C/I3C to request entering bootloader.
-pub const I2C_CMD_ENTER_BOOTLOADER: u8 = 0xF0;
-
-/// MIPI I3C Common Command Codes (CCC) and defining bytes
+/// MIPI I3C Common Command Codes (CCC) and defining bytes, canonical in
+/// `bare_commons::boot::ccc` and re-exported here.
+///
+/// Source: `bare-commons/src/boot.rs` (formerly this file).
 pub mod ccc {
-    /// MIPI I3C Controller broadcast address (0x7E)
-    pub const I3C_BROADCAST_ADDR: u8 = 0x7E;
-
-    // Common Command Codes (CCC)
-    pub const DIRECT_ENEC: u8 = 0x00;
-    pub const DIRECT_DISEC: u8 = 0x01;
-    pub const DIRECT_RSTDAA: u8 = 0x06;
-    pub const BCAST_ENTDAA: u8 = 0x07;
-    pub const BCAST_RSTACT: u8 = 0x2A;
-    pub const DIRECT_SETDASA: u8 = 0x87;
-    pub const DIRECT_RSTACT: u8 = 0x9A;
-    pub const DIRECT_RSTACT_ALT: u8 = 0xAA;
-
-    // RSTACT Defining Bytes
-    pub const RSTACT_DEF_NO_RESET: u8 = 0x00;
-    pub const RSTACT_DEF_PERIPH_RESET: u8 = 0x01;
-    pub const RSTACT_DEF_TGT_RESET: u8 = 0x02;
+    pub use bare_commons::boot::ccc::*;
 }
 
 pub const I3C_BROADCAST_ADDR: u8 = ccc::I3C_BROADCAST_ADDR;
@@ -58,12 +61,6 @@ pub const CCC_BCAST_RSTACT: u8 = ccc::BCAST_RSTACT;
 pub const CCC_DIRECT_RSTACT: u8 = ccc::DIRECT_RSTACT;
 pub const CCC_DIRECT_SETDASA: u8 = ccc::DIRECT_SETDASA;
 pub const RSTACT_DEF_TGT_RESET: u8 = ccc::RSTACT_DEF_TGT_RESET;
-
-/// Standard CAN ID for host node reboot commands.
-pub const CAN_ADMIN_REBOOT_ID: u32 = 0x3F0;
-
-/// Reboot command opcode inside the CAN reboot frame.
-pub const CAN_CMD_REBOOT: u8 = 0x02;
 
 pub mod commands {
     pub const CONNECT: u8 = 0x11;
@@ -103,17 +100,12 @@ pub enum FrameParse {
     },
 }
 
-pub fn crc16_ccitt(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0xffff;
-    for &byte in data {
-        let mut data = byte ^ (crc & 0xff) as u8;
-        data ^= data << 4;
-        crc = (((data as u16) << 8) | (crc >> 8))
-            ^ ((data as u16) >> 4)
-            ^ ((data as u16) << 3);
-    }
-    crc
-}
+/// CRC16-CCITT and CRC32-IEEE helpers, canonical in `bare_commons::crc`
+/// and re-exported here so existing `bareboot_protocol::crc*` paths keep
+/// working.
+///
+/// Source: `bare-commons/src/crc.rs` (formerly this file).
+pub use bare_commons::crc::{crc16_ccitt, crc32, crc32_ieee, crc32_update};
 
 pub fn scan(buf: &[u8]) -> FrameParse {
     // Find a Katapult header. Anything before it cannot be part of a frame.
@@ -249,26 +241,6 @@ pub fn build_connect_payload(
     Ok(payload_len)
 }
 
-/// Incremental IEEE 802.3 CRC32 update (initialize `crc` with `0xFFFF_FFFF`, finalize with `!crc`).
-pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
-/// Standard IEEE 802.3 CRC32 (polynomial 0xEDB88320)
-pub fn crc32(data: &[u8]) -> u32 {
-    !crc32_update(0xFFFF_FFFF, data)
-}
-
 #[inline]
 fn fasthash_mix(mut h: u64) -> u64 {
     h ^= h >> 23;
@@ -369,92 +341,4 @@ pub fn katapult_can_uuid(uid: &[u8]) -> [u8; 6] {
 /// Deterministic fallback 7-bit bus address from silicon UID registers: 0x10 + ((UID[0] ^ UID[1] ^ UID[2]) & 0x3F).
 pub fn fallback_address(uid: &[u32; 3]) -> u8 {
     (0x10 + ((uid[0] ^ uid[1] ^ uid[2]) & 0x3F)) as u8
-}
-
-/// 32-byte cross-reset RAM mailbox placed at 0x2000_7FE0..0x2000_7FFF on STM32H503.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SoftResetMailbox {
-    pub magic: u64,
-    pub dynamic_node_id: u8,
-    pub bus_type: u8,
-    pub flags: u16,
-    pub can_assigned_id: u32,
-    pub reserved: [u32; 3],
-    pub crc32: u32,
-}
-
-impl SoftResetMailbox {
-    pub const SIZE: usize = 32;
-    pub const PAYLOAD_LEN: usize = 28;
-    pub const ADDRESS: usize = SOFT_RESET_MAILBOX_ADDR;
-
-    pub const BUS_TYPE_I2C: u8 = 0;
-    pub const BUS_TYPE_I3C: u8 = 1;
-    pub const BUS_TYPE_CAN: u8 = 2;
-    pub const BUS_TYPE_UART: u8 = 3;
-    pub const BUS_TYPE_USB: u8 = 4;
-
-    pub fn new(magic: u64, dynamic_node_id: u8, bus_type: u8) -> Self {
-        let mut mb = Self {
-            magic,
-            dynamic_node_id,
-            bus_type,
-            flags: 0,
-            can_assigned_id: 0,
-            reserved: [0; 3],
-            crc32: 0,
-        };
-        mb.crc32 = mb.compute_crc32();
-        mb
-    }
-
-    pub fn compute_crc32(&self) -> u32 {
-        let bytes = self.to_bytes();
-        crc32(&bytes[..Self::PAYLOAD_LEN])
-    }
-
-    pub fn is_valid(&self) -> bool {
-        (self.magic == REQUEST_CANBOOT || self.magic == REQUEST_APP)
-            && self.crc32 == self.compute_crc32()
-    }
-
-    pub fn to_bytes(&self) -> [u8; 32] {
-        let mut bytes = [0u8; 32];
-        bytes[0..8].copy_from_slice(&self.magic.to_le_bytes());
-        bytes[8] = self.dynamic_node_id;
-        bytes[9] = self.bus_type;
-        bytes[10..12].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.can_assigned_id.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.reserved[0].to_le_bytes());
-        bytes[20..24].copy_from_slice(&self.reserved[1].to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.reserved[2].to_le_bytes());
-        bytes[28..32].copy_from_slice(&self.crc32.to_le_bytes());
-        bytes
-    }
-
-    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
-        let magic = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let dynamic_node_id = bytes[8];
-        let bus_type = bytes[9];
-        let flags = u16::from_le_bytes([bytes[10], bytes[11]]);
-        let can_assigned_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        let reserved = [
-            u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
-            u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-        ];
-        let crc32 = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
-        Self {
-            magic,
-            dynamic_node_id,
-            bus_type,
-            flags,
-            can_assigned_id,
-            reserved,
-            crc32,
-        }
-    }
 }

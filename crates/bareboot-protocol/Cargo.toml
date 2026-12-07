@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure no_std Katapult-compatible protocol framing and commands"
 
 [dependencies]
+bare-commons = { path = "../../../bare-commons" }
 
 [features]
 default = []
