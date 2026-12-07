@@ -1,0 +1,9 @@
+[package]
+name = "bareboot-partition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Declarative BareBoot flash/SRAM partition definition, derivation, validation, and linker/const emission."
+
+[dependencies]
+

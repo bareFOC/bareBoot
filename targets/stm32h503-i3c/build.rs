@@ -235,6 +235,7 @@ struct ParsedBoardToml {
     bootloader_size: u32,
     app_origin: u32,
     app_size: u32,
+    reserve_size: Option<u32>,
     page_size: u32,
     mailbox_addr: u32,
     boot_window_ms: u32,
@@ -261,6 +262,7 @@ impl Default for ParsedBoardToml {
             bootloader_size: 16_384,
             app_origin: 0x0800_4000,
             app_size: 90_112,
+            reserve_size: None,
             page_size: 8_192,
             mailbox_addr: 0x2000_7FE0,
             boot_window_ms: 1500,
@@ -300,7 +302,6 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
     let mut section = String::new();
     let mut app_origin_set = false;
     let mut app_size_set = false;
-    let mut nvm_size_val: Option<u32> = None;
 
     for raw_line in toml_text.lines() {
         let line = raw_line.trim();
@@ -335,7 +336,7 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
                 "bootloader_size" => if let Some(v) = parse_num_u32(v_raw) { cfg.bootloader_size = v; },
                 "app_origin" => if let Some(v) = parse_num_u32(v_raw) { cfg.app_origin = v; app_origin_set = true; },
                 "app_size" => if let Some(v) = parse_num_u32(v_raw) { cfg.app_size = v; app_size_set = true; },
-                "nvm_size" => { nvm_size_val = parse_num_u32(v_raw); },
+                "reserve_size" => { cfg.reserve_size = parse_num_u32(v_raw); },
                 "page_size" => if let Some(v) = parse_num_u32(v_raw) { cfg.page_size = v; },
                 _ => {}
             },
@@ -383,18 +384,36 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
         }
     }
 
-    if !app_origin_set {
-        cfg.app_origin = cfg.bootloader_origin + cfg.bootloader_size;
+    // Universal layout (bareboot-partition): [bootloader][commit][app][reserve].
+    // reserve_size is REQUIRED (explicit, may be 0) — no silent defaults.
+    let reserve_size = cfg.reserve_size.expect(
+        "[memory] reserve_size is required (explicit, may be 0) — see bareboot-partition",
+    );
+    if cfg.bootloader_origin != cfg.flash_origin {
+        panic!("[memory] bootloader_origin must equal flash_origin (universal layout starts at flash base)");
     }
-    if !app_size_set {
-        let nvm_sz = nvm_size_val.unwrap_or(16_384);
-        let commit_sz = cfg.page_size;
-        cfg.app_size = cfg
-            .flash_size
-            .saturating_sub(cfg.bootloader_size)
-            .saturating_sub(commit_sz)
-            .saturating_sub(nvm_sz);
+    let part_cfg = bareboot_partition::MemoryConfig {
+        flash_base: cfg.flash_origin,
+        flash_size: cfg.flash_size,
+        sector_size: cfg.page_size,
+        bootloader_size: cfg.bootloader_size,
+        reserve_size,
+        ram_base: cfg.ram_origin,
+        ram_size: cfg.ram_size,
+    };
+    let derived = bareboot_partition::derive(&part_cfg)
+        .unwrap_or_else(|e| panic!("partition derivation failed: {e}"));
+    if app_origin_set && cfg.app_origin != derived.app_base {
+        panic!("[memory] app_origin {0:#010X} does not match derived app_base {1:#010X} (bootloader|commit|app|reserve)", cfg.app_origin, derived.app_base);
     }
+    if app_size_set && cfg.app_size != derived.app_size {
+        panic!("[memory] app_size {} does not match derived app_size {}", cfg.app_size, derived.app_size);
+    }
+    if cfg.mailbox_addr != derived.mailbox_addr {
+        panic!("[memory] mailbox_address {0:#010X} does not match derived mailbox {1:#010X} (RAM_END-32)", cfg.mailbox_addr, derived.mailbox_addr);
+    }
+    cfg.app_origin = derived.app_base;
+    cfg.app_size = derived.app_size;
 
     cfg
 }
@@ -493,16 +512,17 @@ fn main() {
         .write_all(generated.as_bytes())
         .unwrap();
 
-    let stack_start = parsed.ram_origin + parsed.ram_size - 48;
-    let ram_len = parsed.ram_size - 48;
-    let memory_x = format!(
-        "MEMORY\n{{\n  FLASH : ORIGIN = 0x{:08X}, LENGTH = {}K\n  RAM   : ORIGIN = 0x{:08X}, LENGTH = {}\n}}\n_stack_start = 0x{:08X};\n",
-        parsed.bootloader_origin,
-        parsed.bootloader_size / 1024,
-        parsed.ram_origin,
-        ram_len,
-        stack_start,
-    );
+    let part_cfg = bareboot_partition::MemoryConfig {
+        flash_base: parsed.flash_origin,
+        flash_size: parsed.flash_size,
+        sector_size: parsed.page_size,
+        bootloader_size: parsed.bootloader_size,
+        reserve_size: parsed.reserve_size.expect("reserve_size validated in parse"),
+        ram_base: parsed.ram_origin,
+        ram_size: parsed.ram_size,
+    };
+    let derived = bareboot_partition::derive(&part_cfg).expect("partition derivation (validated in parse)");
+    let memory_x = bareboot_partition::emit_memory_x(&part_cfg, &derived);
     File::create(out.join("memory.x"))
         .unwrap()
         .write_all(memory_x.as_bytes())
@@ -530,15 +550,10 @@ fn main() {
 
     let host_bitrate = parsed.host_bitrate;
     let board_cfg_rs = format!(
-        "pub const APP_BASE: u32 = 0x{app_base:08X};\n\
-         pub const APP_END: u32 = 0x{app_end:08X};\n\
-         pub const COMMIT_BASE: u32 = 0x{commit_base:08X};\n\
-         pub const COMMIT_SIZE: usize = {commit_size};\n\
-         pub const PAGE_SIZE: usize = {page_size};\n\
-         pub const RAM_START: u32 = 0x{:08X};\n\
-         pub const RAM_END: u32 = 0x{:08X};\n\
-         pub const MAILBOX_ADDR: u32 = 0x{:08X};\n\
-         pub const BOOT_WINDOW_MS: u32 = {};\n\
+        "{}{}{}",
+        bareboot_partition::emit_consts(&part_cfg, &derived),
+        format!("pub const PAGE_SIZE: usize = {page_size};\n"),
+        format!("pub const BOOT_WINDOW_MS: u32 = {};\n\
          pub const HOST_STATIC_ADDR: u8 = 0x{:02X};\n\
          pub const HOST_BITRATE: u32 = {host_bitrate};\n\
          pub const HOST_PROTOCOL: &str = \"{protocol}\";\n\
@@ -555,16 +570,13 @@ fn main() {
          pub const HOST_SDA_PORT: char = '{}';\n\
          pub const HOST_SDA_PIN: u8 = {};\n\
          pub const HOST_AF: u8 = {host_af};\n",
-        parsed.ram_origin,
-        parsed.ram_origin + parsed.ram_size,
-        parsed.mailbox_addr,
         parsed.boot_window_ms,
         parsed.host_static_addr,
         parsed.host_scl.0,
         parsed.host_scl.1,
         parsed.host_sda.0,
         parsed.host_sda.1,
-    );
+    ));
     File::create(out.join("board_config_generated.rs"))
         .unwrap()
         .write_all(board_cfg_rs.as_bytes())

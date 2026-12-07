@@ -406,6 +406,10 @@ pub struct BootConfig {
     pub protocol_version: u32,
     pub app_base: u32,
     pub app_end: u32,
+    /// Base of the commit-journal region (one erase block). With the
+    /// universal layout this is between bootloader and application;
+    /// targets with journal-after-app set it to `app_end`.
+    pub commit_base: u32,
     pub block_size: usize,
     pub mcu_type: &'static [u8],
     pub software_version: &'static [u8],
@@ -481,6 +485,7 @@ mod advanced_tests {
             protocol_version: 0x00010100,
             app_base: 0x1000,
             app_end: 0x2000,
+            commit_base: 0x2000,
             block_size: 64,
             mcu_type: b"ch32v203",
             software_version: b"dev",
@@ -502,6 +507,7 @@ mod advanced_tests {
             protocol_version: 0x00010100,
             app_base: 0x1000,
             app_end: 0x2000,
+            commit_base: 0x2000,
             block_size: 64,
             mcu_type: b"ch32",
             software_version: b"dev",

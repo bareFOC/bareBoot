@@ -1218,6 +1218,7 @@ impl BootPlatform for Stm32H5Platform {
             protocol_version: 1,
             app_base: APP_BASE,
             app_end: APP_END,
+        commit_base: COMMIT_BASE,
             block_size: BLOCK_SIZE,
             mcu_type: b"stm32h503kb",
             software_version: SOFTWARE_VERSION,

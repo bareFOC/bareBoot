@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/bareboot-protocol",
+    "crates/bareboot-partition",
     "crates/bareboot-core",
     "crates/bareboot-arch-cortexm",
     "crates/bareboot-arch-riscv",
@@ -30,6 +31,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 bareboot-protocol = { path = "crates/bareboot-protocol" }
+bareboot-partition = { path = "crates/bareboot-partition" }
 bareboot-core = { path = "crates/bareboot-core", default-features = false }
 bareboot-arch-cortexm = { path = "crates/bareboot-arch-cortexm" }
 bareboot-arch-riscv = { path = "crates/bareboot-arch-riscv" }

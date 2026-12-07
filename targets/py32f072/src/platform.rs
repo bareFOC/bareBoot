@@ -13,7 +13,7 @@
 #![cfg(target_arch = "arm")]
 
 use crate::flash::{
-    Py32FlashTarget, APP_BASE, APP_END, FLASH_PAGE_SIZE, FLASH_SECTOR_SIZE, MAILBOX_ADDR,
+    Py32FlashTarget, APP_BASE, APP_END, FLASH_PAGE_SIZE, FLASH_SECTOR_SIZE, MAILBOX_ADDR, GUARD_ADDR,
     RAM_BASE, RAM_END,
 };
 use bareboot_core::{
@@ -25,7 +25,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 const BOOT_WINDOW_MS: u32 = 3000;
 const BLOCK_SIZE: usize = 64;
-const COMMIT_BASE: u32 = APP_END; // commit record in the NVM sector after the app slot
+const COMMIT_BASE: u32 = 0x0800_4000; // commit journal sector between bootloader and app (universal layout)
 const COMMIT_SIZE: usize = FLASH_SECTOR_SIZE;
 
 /// `FlashRegion` view over the PY32F072 register-level flash.
@@ -214,6 +214,7 @@ impl BootPlatform for Py32Platform {
             protocol_version: 0x0001_0100,
             app_base: APP_BASE,
             app_end: APP_END,
+            commit_base: COMMIT_BASE,
             block_size: BLOCK_SIZE,
             mcu_type: b"py32f072",
             software_version: b"dev",
@@ -228,6 +229,9 @@ impl BootPlatform for Py32Platform {
     }
     fn mailbox_addr(&self) -> Option<u32> {
         Some(MAILBOX_ADDR as u32)
+    }
+    fn boot_loop_guard_addr(&self) -> Option<usize> {
+        Some(GUARD_ADDR)
     }
     fn reset_reason(&self) -> ResetReason {
         ResetReason::PowerOn

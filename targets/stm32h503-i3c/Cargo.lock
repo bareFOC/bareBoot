@@ -37,6 +37,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bareboot-partition"
+version = "0.1.0"
+
+[[package]]
 name = "bareboot-protocol"
 version = "0.1.0"
 
@@ -47,6 +51,7 @@ dependencies = [
  "bareboot-arch-cortexm",
  "bareboot-core",
  "bareboot-framing",
+ "bareboot-partition",
  "bareboot-protocol",
  "cortex-m",
  "cortex-m-rt",

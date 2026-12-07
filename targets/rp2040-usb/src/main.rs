@@ -13,7 +13,7 @@ use bareboot_rp2040::commit_state::{
     encode_record, read as read_commit, STATE_UPDATE_IN_PROGRESS, STATE_VALID,
 };
 use bareboot_rp2040::{
-    mailbox_from_initial_sp, should_enter_recovery, valid_app_vector, APP_BASE, APP_END,
+    mailbox_from_initial_sp, should_enter_recovery, valid_app_vector, APP_BASE, COMMIT_STATE_XIP, APP_END,
     BOOTLOADER_XIP,
 };
 use core::hint::black_box;
@@ -419,6 +419,7 @@ async fn main(_spawner: Spawner) {
         protocol_version: 0x0001_0100,
         app_base: APP_BASE,
         app_end: APP_END,
+        commit_base: COMMIT_STATE_XIP,
         block_size: BLOCK_SIZE,
         mcu_type: b"rp2040",
         software_version: b"dev",

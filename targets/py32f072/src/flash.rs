@@ -5,11 +5,13 @@ use bareboot_core::{ArchBoot, CoreError, FlashTarget};
 use core::ptr::{read_volatile, write_volatile};
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
-pub const APP_BASE: u32 = 0x0800_4000;
-pub const APP_END: u32 = 0x0801_C000; // 112 KiB app slot (last 16 KiB reserved for NVM)
+pub const APP_BASE: u32 = 0x0800_5000; // bootloader 16K + commit sector 4K
+pub const APP_END: u32 = 0x0801_C000; // 92 KiB app slot (last 16 KiB reserved: commit is before app, reserve after)
 pub const RAM_BASE: u32 = 0x2000_0000;
 pub const RAM_END: u32 = 0x2000_4000;
-pub const MAILBOX_ADDR: usize = 0x2000_3FF8;
+pub const MAILBOX_ADDR: usize = RAM_END as usize - 32;
+/// Boot-loop guard record (top 48 B of SRAM reservation).
+pub const GUARD_ADDR: usize = RAM_END as usize - 48;
 pub const PY32F072_UID_BASE: usize = 0x1FFF_0E00;
 
 /// PY32F072 flash program page = 128 bytes; sector erase = 4096 bytes.

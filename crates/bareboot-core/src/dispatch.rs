@@ -131,7 +131,7 @@ where
             // FULL app CRC32. The journal appends records sequentially; scan
             // like MonotonicCommitJournal::init (stop at erased/torn slot)
             // instead of reporting slot 0 forever.
-            let commit_base = writer.config().app_end;
+            let commit_base = writer.config().commit_base;
             let (mut magic, mut state, mut app_len, mut app_crc) = (0u32, 0u32, 0u32, 0u32);
             let mut off = 0u32;
             loop {

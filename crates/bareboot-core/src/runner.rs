@@ -856,6 +856,7 @@ mod tests {
                 protocol_version: 1,
                 app_base: APP_BASE,
                 app_end: APP_END,
+                commit_base: COMMIT_BASE,
                 block_size: 64,
                 mcu_type: b"mock",
                 software_version: b"0.1",
