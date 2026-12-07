@@ -127,9 +127,12 @@ boot-window/CRC/journal/jump lifecycle to `bareboot_core::BootRunner`:
 | `rp2350-usb` | `thumbv8m.main-none-eabihf` | USB CDC (embassy-usb bridge) | Cortex-M | 28 KiB (`0x10007000` journal) | core monotonic journal | 21,792 B |
 | `rp2040-usb` | `thumbv6m-none-eabi` | USB CDC (feature: UART Multibus) | Cortex-M | 28 KiB + 256 B boot2 | core monotonic journal | 25,680 B (MB: 18,480 B) |
 | `ch32v203-usb` | `riscv32imc-unknown-none-elf` | USB CDC (feature: UART Multibus) | RISC-V (`bareboot-arch-riscv`) | 28 KiB (`0x08007000` journal, app `0x08008000`) | core monotonic journal | 25,582 B (MB: 16,056 B) |
+| `nrf52840-usb` | `thumbv7em-none-eabihf` | USB CDC (embassy-usb bridge) | Cortex-M | 32 KiB (journal `0x00008000`, app `0x00009000`) | core monotonic journal | 21,048 B 🔶 |
+| `nrf52840-uart` | `thumbv7em-none-eabihf` | UART (UARTE0 @ 250000) | Cortex-M | 32 KiB (journal `0x00008000`, app `0x00009000`) | core monotonic journal | 11,708 B 🔶 |
 
-Verification is code-only for the RP/CH32 migrations (cross-compile +
-host tests; no hardware in that change) — STM32H503 is hardware-verified.
+Verification is code-only for the RP/CH32 migrations and the nRF52840 targets
+(🔶; cross-compile + host tests; no hardware in those changes) —
+STM32H503 is hardware-verified.
 
 ```sh
 # RP2350 USB CDC bootloader

@@ -15,6 +15,8 @@ exclude = [
     "targets/rp2040-usb",
     "targets/py32f072",
     "targets/ch32v203-usb",
+    "targets/nrf52840-usb",
+    "targets/nrf52840-uart",
     "tests/blink-test",
     "tests/flashprobe",
     "tests/standalone-pwriter",
