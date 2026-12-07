@@ -48,10 +48,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "bareboot-arch-cortexm"
+version = "0.1.0"
+dependencies = [
+ "bareboot-core",
+ "cortex-m",
+]
+
+[[package]]
 name = "bareboot-core"
 version = "0.1.0"
 dependencies = [
  "bareboot-protocol",
+ "embedded-storage",
+]
+
+[[package]]
+name = "bareboot-framing"
+version = "0.1.0"
+dependencies = [
+ "bareboot-core",
+ "bareboot-protocol",
+ "embedded-io 0.6.1",
 ]
 
 [[package]]
@@ -62,7 +80,9 @@ version = "0.1.0"
 name = "bareboot-rp2350"
 version = "0.1.0"
 dependencies = [
+ "bareboot-arch-cortexm",
  "bareboot-core",
+ "bareboot-framing",
  "bareboot-protocol",
  "cortex-m",
  "cortex-m-rt",

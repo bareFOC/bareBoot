@@ -16,3 +16,16 @@ REGION_ALIAS("REGION_DATA", RAM);
 REGION_ALIAS("REGION_BSS", RAM);
 REGION_ALIAS("REGION_HEAP", RAM);
 REGION_ALIAS("REGION_STACK", RAM);
+
+/* RP2040 second-stage bootloader (embassy-rp emits the 256 B boot2 blob
+ * into .boot2): the bootrom executes it from flash origin, so it must be
+ * placed in the BOOT2 region before the vector table — cortex-m-rt's
+ * link.x has no .boot2 handling and would otherwise orphan it. */
+SECTIONS
+{
+    .boot2 :
+    {
+        KEEP(*(.boot2));
+    } > BOOT2
+}
+ASSERT(SIZEOF(.boot2) == 0x100, "RP2040 boot2 must be exactly 256 bytes at flash origin")

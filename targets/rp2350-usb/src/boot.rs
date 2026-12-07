@@ -2,11 +2,17 @@
 //!
 //! Flash layout contract (XIP addresses):
 //!   bootloader code: 0x10000000 .. 0x10007000 (28 KB)
-//!   commit state:    0x10007000 .. 0x10008000 (4 KB, last bootloader sector)
+//!   commit journal:  0x10007000 .. 0x10008000 (4 KB, last bootloader sector;
+//!                    core `MonotonicCommitJournal` format, see
+//!                    `bareboot-core::commit` — the former RP-local
+//!                    `commit_state` codec was removed by the platform
+//!                    unification; old-codec records decode as invalid)
 //!   app slot:        0x10008000 .. 0x10140000
 //!   SYSTEM_FS:       0x10140000 .. 0x10240000 (never touched by this bootloader)
-
-use crate::commit_state::CommitState;
+//!
+//! These helpers remain for host tests and layout constants; the runtime
+//! boot decision itself now lives in `bareboot_core::BootRunner` (cookie
+//! via `legacy_cookie_addr`, integrity via journal + vector validation).
 
 /// XIP base of the bootloader itself. Its vector table supplies the initial SP
 /// used to derive the cookie mailbox address.
@@ -53,10 +59,11 @@ pub fn valid_app_vector(sp: u32, pc: u32) -> bool {
 /// Decide whether recovery mode must be entered.
 ///
 /// Recovery is required when the host placed the cookie, when the app vector
-/// table is missing/corrupt, or when the persisted commit state is not VALID.
-/// The commit check prevents booting a torn or interrupted update.
-pub fn should_enter_recovery(cookie: u64, sp: u32, pc: u32, commit: CommitState) -> bool {
-    cookie_present(cookie) || !valid_app_vector(sp, pc) || !commit.is_valid()
+/// table is missing/corrupt, or when the persisted commit journal is not
+/// VALID (`commit_valid` is the core journal verdict). The commit check
+/// prevents booting a torn or interrupted update.
+pub fn should_enter_recovery(cookie: u64, sp: u32, pc: u32, commit_valid: bool) -> bool {
+    cookie_present(cookie) || !valid_app_vector(sp, pc) || !commit_valid
 }
 
 /// Derive the SRAM cookie mailbox address from the bootloader's initial SP.
@@ -111,16 +118,15 @@ mod tests {
         let sp = 0x2000_4000;
         let pc = APP_BASE + 1;
         // Valid committed image, no cookie -> boot.
-        assert!(!should_enter_recovery(0, sp, pc, CommitState::Valid));
+        assert!(!should_enter_recovery(0, sp, pc, true));
         // Cookie forces recovery regardless of commit state.
-        assert!(should_enter_recovery(COOKIE, sp, pc, CommitState::Valid));
+        assert!(should_enter_recovery(COOKIE, sp, pc, true));
         // Invalid vector forces recovery.
-        assert!(should_enter_recovery(0, 0, 0, CommitState::Valid));
-        assert!(should_enter_recovery(0, RAM_BASE - 1, pc, CommitState::Valid));
-        assert!(should_enter_recovery(0, sp, PC_END | 1, CommitState::Valid));
-        // In-progress or invalid commit state forces recovery even with a valid vector.
-        assert!(should_enter_recovery(0, sp, pc, CommitState::UpdateInProgress));
-        assert!(should_enter_recovery(0, sp, pc, CommitState::Invalid));
+        assert!(should_enter_recovery(0, 0, 0, true));
+        assert!(should_enter_recovery(0, RAM_BASE - 1, pc, true));
+        assert!(should_enter_recovery(0, sp, PC_END | 1, true));
+        // In-progress or invalid commit journal forces recovery even with a valid vector.
+        assert!(should_enter_recovery(0, sp, pc, false));
     }
 
     #[test]

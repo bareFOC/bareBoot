@@ -17,8 +17,10 @@ bench = false
 [dependencies]
 bareboot-core = { path = "../../crates/bareboot-core" }
 bareboot-protocol = { path = "../../crates/bareboot-protocol" }
+bareboot-framing = { path = "../../crates/bareboot-framing" }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
+bareboot-arch-cortexm = { path = "../../crates/bareboot-arch-cortexm" }
 cortex-m = "0.7.7"
 cortex-m-rt = "0.7.5"
 embassy-rp = { version = "0.10.0", features = ["rp2040", "critical-section-impl", "time-driver"] }
@@ -39,3 +41,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[features]
+# UART Multibus split-segment profile (uart-multibus-transport task 3.3):
+# PL011 dual-mode transport (GP0=UP via PADS.OD, GP1=DOWN) instead of USB
+# CDC (both run on the same BootPlatform/BootRunner; bareboot-framing is a
+# hard dep for both paths). Bench verification deferred.
+uart-multibus = []

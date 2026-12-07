@@ -27,10 +27,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "bareboot-ch32v203-usb"
+name = "bareboot-arch-riscv"
 version = "0.1.0"
 dependencies = [
  "bareboot-core",
+]
+
+[[package]]
+name = "bareboot-ch32v203-usb"
+version = "0.1.0"
+dependencies = [
+ "bareboot-arch-riscv",
+ "bareboot-core",
+ "bareboot-framing",
  "bareboot-protocol",
  "ch32-hal",
  "embassy-executor",
@@ -47,6 +56,16 @@ name = "bareboot-core"
 version = "0.1.0"
 dependencies = [
  "bareboot-protocol",
+ "embedded-storage",
+]
+
+[[package]]
+name = "bareboot-framing"
+version = "0.1.0"
+dependencies = [
+ "bareboot-core",
+ "bareboot-protocol",
+ "embedded-io 0.6.1",
 ]
 
 [[package]]
@@ -152,9 +171,8 @@ dependencies = [
 
 [[package]]
 name = "ch32-metapac"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7dc7dd8cf8ab9b6ab9dda79f7d2b3f974acee4111634792ca713c45f801699d"
+version = "0.2.0"
+source = "git+https://github.com/ch32-rs/ch32-metapac?rev=7c1efa1f500428cba880f6f92df5be03069c9146#7c1efa1f500428cba880f6f92df5be03069c9146"
 dependencies = [
  "cortex-m",
  "riscv",
@@ -757,9 +775,9 @@ dependencies = [
 
 [[package]]
 name = "qingke"
-version = "0.8.2"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd545170e96cc2e30a74a55d87ff5b8590e30be767a58667a739294b5abeeed3"
+checksum = "8d0b8e7dff283029f4c4b75c1301acbfaf7ad5dbd3d16a72f35822697949b879"
 dependencies = [
  "bit_field",
  "cfg-if",
@@ -769,9 +787,9 @@ dependencies = [
 
 [[package]]
 name = "qingke-rt"
-version = "0.8.2"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6305ff7b029967b80fb002dbf3b18ce2e9e280d1d22c062aaca1efa4267c1e8a"
+checksum = "6933982ef8203cec76e725e9352c6c916f9d6694dd36025a4e6c333026c03182"
 dependencies = [
  "qingke",
  "qingke-rt-macros",

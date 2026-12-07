@@ -61,10 +61,12 @@ bareBoot/
 │   ├── bareboot-protocol    # Katapult-compatible wire framing, CRC, and commands
 │   ├── bareboot-core        # Core bootloader runtime traits, dispatcher, safe pins, paged flash writer
 │   └── bareboot-engine      # Headless execution worker, makeflash runner, dual TOML parser
-├── targets/                 # Concrete MCU bootloader targets
-│   ├── rp2350-usb           # RP2350 USB CDC bootloader with BareBoot recovery
-│   ├── ch32v203-usb         # CH32V203 USB CDC bootloader
-│   └── stm32h503            # STM32H503 C dynamic target sources, patches, and configs
+├── targets/                 # Concrete MCU bootloader targets (all BootPlatform + BootRunner)
+│   ├── stm32h503-i3c        # STM32H503 I2C/I3C/UART/USB (pilot, TOML cfg-driven)
+│   ├── py32f072             # PY32F072 UART
+│   ├── rp2350-usb           # RP2350 USB CDC (+ bootrom IMAGE_DEFINITION in binary)
+│   ├── rp2040-usb           # RP2040 USB CDC (boot2 at flash origin)
+│   └── ch32v203-usb         # CH32V203 USB CDC / UART Multibus (RISC-V)
 ├── host/                    # Host-side flashing tools and scripts
 │   ├── bareboot-client      # Headless Katapult flashing client library
 │   ├── bareboot-cli         # Command-line flashing tool
@@ -111,18 +113,40 @@ The standalone `bareboot-gui` application has been absorbed into the unified `ba
 
 ### Target Firmware (Embedded)
 
-Target bootloaders reside in `targets/` with isolated target toolchains:
+Target bootloaders reside in `targets/` with isolated target toolchains;
+each target directory's `.cargo/config.toml` selects its triple and
+`-Tlink.x`. Every target implements the same `BootPlatform` contract
+(`Flash` + `CommitFlash` regions, `Transport`, `Watchdog`, `Timer`,
+`Arch`, plus `PinDriver` safe pins applied at platform init) and delegates
+boot-window/CRC/journal/jump lifecycle to `bareboot_core::BootRunner`:
+
+| Target | Triple | Transport (default) | Arch | Boot slot | Commit journal | Measured image |
+|---|---|---|---|---|---|---|
+| `stm32h503-i3c` | `thumbv8m.main-none-eabihf` | I2C/I3C/UART(+USB cfg) | Cortex-M | 16 KiB | `0x08004000` sector | in `ci_check.sh` |
+| `py32f072` | `thumbv6m-none-eabi` | UART | Cortex-M | 16 KiB | `0x08004000` sector | in `ci_check.sh` |
+| `rp2350-usb` | `thumbv8m.main-none-eabihf` | USB CDC (embassy-usb bridge) | Cortex-M | 28 KiB (`0x10007000` journal) | core monotonic journal | 21,792 B |
+| `rp2040-usb` | `thumbv6m-none-eabi` | USB CDC (feature: UART Multibus) | Cortex-M | 28 KiB + 256 B boot2 | core monotonic journal | 25,680 B (MB: 18,480 B) |
+| `ch32v203-usb` | `riscv32imc-unknown-none-elf` | USB CDC (feature: UART Multibus) | RISC-V (`bareboot-arch-riscv`) | 28 KiB (`0x08007000` journal, app `0x08008000`) | core monotonic journal | 25,582 B (MB: 16,056 B) |
+
+Verification is code-only for the RP/CH32 migrations (cross-compile +
+host tests; no hardware in that change) — STM32H503 is hardware-verified.
 
 ```sh
 # RP2350 USB CDC bootloader
 cd targets/rp2350-usb
-cargo test  # runs host unit tests
-cargo build --release --target thumbv8m.main-none-eabihf
+cargo build --release
+cargo test --target x86_64-unknown-linux-gnu   # host boot-helper tests
 
-# CH32V203 USB bootloader
+# CH32V203 USB bootloader (requires the ref/ch32-hal checkout)
 cd targets/ch32v203-usb
-cargo build --release --target riscv32imac-unknown-none-elf
+cargo build --release
 ```
+
+> **Commit-journal migration (RP2/CH32):** the core `MonotonicCommitJournal`
+> format is authoritative. RP targets previously used a local
+> `commit_state` codec and CH32 none at all; apps flashed by those
+> bootloaders decode as invalid and land in recovery for **one reflash**
+> through the new bootloader (never boots torn).
 
 ## Configuration
 

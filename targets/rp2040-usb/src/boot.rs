@@ -2,10 +2,14 @@
 //!
 //! Flash layout contract (XIP addresses):
 //!   bootloader code: 0x10000000 .. 0x10007000 (28 KB including boot2)
-//!   commit state:    0x10007000 .. 0x10008000 (4 KB, last bootloader sector)
+//!   commit journal:  0x10007000 .. 0x10008000 (4 KB, last bootloader sector;
+//!                    core `MonotonicCommitJournal` format — the former
+//!                    RP-local `commit_state` codec was removed by the
+//!                    platform unification; old records decode as invalid)
 //!   app slot:        0x10008000 .. 0x10140000
-
-use crate::commit_state::CommitState;
+//!
+//! Runtime boot decisions now live in `bareboot_core::BootRunner`; these
+//! helpers remain for host tests and layout constants.
 
 /// XIP base of the bootloader itself.
 pub const BOOTLOADER_XIP: u32 = 0x1000_0000;
@@ -44,8 +48,8 @@ pub fn valid_app_vector(sp: u32, pc: u32) -> bool {
         && (pc >= APP_BASE && pc < PC_END)
 }
 
-pub fn should_enter_recovery(cookie: u64, sp: u32, pc: u32, commit: CommitState) -> bool {
-    cookie_present(cookie) || !valid_app_vector(sp, pc) || !commit.is_valid()
+pub fn should_enter_recovery(cookie: u64, sp: u32, pc: u32, commit_valid: bool) -> bool {
+    cookie_present(cookie) || !valid_app_vector(sp, pc) || !commit_valid
 }
 
 pub fn mailbox_from_initial_sp(initial_sp: u32) -> Option<usize> {
@@ -77,8 +81,8 @@ mod tests {
     fn recovery_decision_matrix() {
         let sp = 0x2000_4000;
         let pc = APP_BASE + 1;
-        assert!(!should_enter_recovery(0, sp, pc, CommitState::Valid));
-        assert!(should_enter_recovery(COOKIE, sp, pc, CommitState::Valid));
-        assert!(should_enter_recovery(0, sp, pc, CommitState::UpdateInProgress));
+        assert!(!should_enter_recovery(0, sp, pc, true));
+        assert!(should_enter_recovery(COOKIE, sp, pc, true));
+        assert!(should_enter_recovery(0, sp, pc, false));
     }
 }

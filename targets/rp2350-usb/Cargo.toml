@@ -21,6 +21,8 @@ bareboot-protocol = { path = "../../crates/bareboot-protocol" }
 # Hardware-only dependencies are ARM-only so `cargo test` can run the pure
 # boot-decision helpers on the host without pulling in ARM inline assembly.
 [target.'cfg(target_arch = "arm")'.dependencies]
+bareboot-arch-cortexm = { path = "../../crates/bareboot-arch-cortexm" }
+bareboot-framing = { path = "../../crates/bareboot-framing" }
 cortex-m = "0.7.7"
 cortex-m-rt = "0.7.5"
 embassy-rp = { version = "0.10.0", features = ["rp235xa", "critical-section-impl", "time-driver"] }
