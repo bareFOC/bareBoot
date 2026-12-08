@@ -66,14 +66,7 @@ impl SerialBus {
             }
             libc::cfmakeraw(&mut termios);
 
-            let speed = match baud {
-                9600 => libc::B9600,
-                19200 => libc::B19200,
-                38400 => libc::B38400,
-                57600 => libc::B57600,
-                115200 => libc::B115200,
-                _ => libc::B115200,
-            };
+            let speed = termios_baud(baud).unwrap_or(libc::B115200);
             libc::cfsetispeed(&mut termios, speed);
             libc::cfsetospeed(&mut termios, speed);
 
@@ -145,5 +138,77 @@ impl HostBus for SerialBus {
             }
         }
         Err(HostError("serial response timeout".to_string()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn termios_baud(baud: u32) -> Option<libc::speed_t> {
+    // Standard rates incl. the UART Multibus operating tiers (115200 boot,
+    // 1 Mbps default, 2 Mbps opt-in) via Linux B-other constants.
+    Some(match baud {
+        9600 => libc::B9600,
+        19200 => libc::B19200,
+        38400 => libc::B38400,
+        57600 => libc::B57600,
+        115200 => libc::B115200,
+        230400 => libc::B230400,
+        460800 => libc::B460800,
+        500000 => libc::B500000,
+        576000 => libc::B576000,
+        921600 => libc::B921600,
+        1000000 => libc::B1000000,
+        1152000 => libc::B1152000,
+        1500000 => libc::B1500000,
+        2000000 => libc::B2000000,
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+impl SerialBus {
+    /// Switch the baud rate in place (UART Multibus SET_BAUD host side:
+    /// after the commit delay, with the new tier already live on nodes).
+    pub fn set_baud(&mut self, baud: u32) -> Result<(), HostError> {
+        use std::os::unix::io::AsRawFd;
+        let speed = termios_baud(baud)
+            .ok_or_else(|| HostError(format!("unsupported serial baud: {baud}")))?;
+        let fd = self.file.as_raw_fd();
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut termios) != 0 {
+                return Err(HostError("tcgetattr failed in set_baud".to_string()));
+            }
+            libc::cfsetispeed(&mut termios, speed);
+            libc::cfsetospeed(&mut termios, speed);
+            if libc::tcsetattr(fd, libc::TCSANOW, &termios) != 0 {
+                return Err(HostError("tcsetattr failed in set_baud".to_string()));
+            }
+            libc::tcflush(fd, libc::TCIFLUSH);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::multibus::MultibusByteIo for SerialBus {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), HostError> {
+        use std::io::Write;
+        self.file
+            .write_all(data)
+            .map_err(|e| HostError(format!("serial multibus write failed: {e}")))?;
+        self.file
+            .flush()
+            .map_err(|e| HostError(format!("serial multibus flush failed: {e}")))
+    }
+
+    fn read_available(&mut self, buf: &mut [u8]) -> Result<usize, HostError> {
+        use std::io::Read;
+        self.file
+            .read(buf)
+            .map_err(|e| HostError(format!("serial multibus read failed: {e}")))
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<(), HostError> {
+        SerialBus::set_baud(self, baud)
     }
 }

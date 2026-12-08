@@ -3,6 +3,8 @@
 pub mod error;
 pub mod flash_runner;
 pub mod framing;
+pub mod multibus;
+pub mod passthrough;
 pub mod session;
 pub mod transport;
 pub mod android_usb;
@@ -21,7 +23,12 @@ pub use error::HostError;
 pub use flash_runner::run_flash;
 pub use session::{ConnectInfo, FlashSession};
 pub use transport::{HostBus, InMemoryBus};
+pub use multibus::{DiscoveredNode, MultibusByteIo, ProbeOutcome, SerialMultibusBus};
 pub use android_usb::AndroidUsbBus;
+pub use passthrough::{
+    open_passthrough, request_bootloader, PassthroughBus, ENTER_BOOTLOADER_STROBE, KATAPULT_BUS,
+    KATAPULT_NODE,
+};
 pub use web_serial::WebSerialBus;
 #[cfg(target_os = "linux")]
 pub use can::SocketCanBus;
@@ -50,7 +57,7 @@ impl BarebootConfig {
             return Err("target must not be empty".to_string());
         }
         match self.transport.as_str() {
-            "can" | "i2c" | "uart" | "usb" => {}
+            "can" | "i2c" | "uart" | "usb" | "uart-multibus" => {}
             other => return Err(format!("unsupported transport: {other}")),
         }
         if self.boot_window_ms < 50 {

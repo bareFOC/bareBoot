@@ -27,18 +27,18 @@ impl BuildTarget {
     pub fn name(&self) -> &'static str {
         match self {
             BuildTarget::BlinkTest => "blink-test (STM32F103 App)",
-            BuildTarget::Bareboot => "bareboot (Core Bootloader)",
-            BuildTarget::BarebootCh32v203Usb => "bareboot-ch32v203-usb (USB BL)",
+            BuildTarget::Bareboot => "bareboot-stm32h503 (Platform Bootloader)",
+            BuildTarget::BarebootCh32v203Usb => "bareboot-ch32v203 (USB/UART BL)",
             BuildTarget::TestFirmware => "test-firmware (RISC-V/ARM Tests)",
         }
     }
 
     pub fn manifest_path(&self) -> &'static str {
         match self {
-            BuildTarget::BlinkTest => "blink-test/Cargo.toml",
-            BuildTarget::Bareboot => "bareboot/Cargo.toml",
-            BuildTarget::BarebootCh32v203Usb => "bareboot-ch32v203-usb/Cargo.toml",
-            BuildTarget::TestFirmware => "test-firmware/Cargo.toml",
+            BuildTarget::BlinkTest => "tests/blink-test/Cargo.toml",
+            BuildTarget::Bareboot => "platforms/stm32h503/Cargo.toml",
+            BuildTarget::BarebootCh32v203Usb => "platforms/ch32v203/Cargo.toml",
+            BuildTarget::TestFirmware => "tests/test-firmware/Cargo.toml",
         }
     }
 
@@ -305,10 +305,20 @@ pub fn stream_makeflash(
 
                 #[cfg(target_os = "linux")]
                 {
-                    use bareboot_client::{HostBus, InMemoryBus, SerialBus, SocketCanBus};
+                    use bareboot_client::{HostBus, InMemoryBus, SerialBus, SerialMultibusBus, SocketCanBus};
                     let bus: Box<dyn HostBus> = match flash_prof.backend.as_str() {
                         "serial" => match SerialBus::new(&flash_prof.serial_device, flash_prof.baud) {
                             Ok(b) => Box::new(b),
+                            Err(e) => {
+                                let _ = output.send(UiEvent::Error { message: e.to_string() });
+                                return;
+                            }
+                        },
+                        "serial-multibus" => match SerialBus::new(&flash_prof.serial_device, flash_prof.baud) {
+                            Ok(sb) => {
+                                let addr = u8::from_str_radix(flash_prof.multibus_addr.trim_start_matches("0x"), 16).unwrap_or(0x30);
+                                Box::new(SerialMultibusBus::new(sb, addr, flash_prof.baud)) as Box<dyn HostBus>
+                            }
                             Err(e) => {
                                 let _ = output.send(UiEvent::Error { message: e.to_string() });
                                 return;
@@ -417,7 +427,7 @@ mod tests {
         let targets = BuildTarget::all();
         assert_eq!(targets.len(), 4);
         assert!(targets[0].name().contains("blink-test"));
-        assert_eq!(targets[0].manifest_path(), "blink-test/Cargo.toml");
+        assert_eq!(targets[0].manifest_path(), "tests/blink-test/Cargo.toml");
     }
 
     #[test]

@@ -12,4 +12,5 @@ embedded-storage = { version = "0.3", default-features = false }
 [features]
 default = ["bareboot-diag", "led-patterns"]
 bareboot-diag = []
+boot-crc-verify = []
 led-patterns = []

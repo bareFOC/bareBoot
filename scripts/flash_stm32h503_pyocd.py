@@ -20,6 +20,14 @@ def main():
         patch_addr = int(argv[i+1], 0)
         argv = argv[:i] + argv[i+2:]
         assert 0x08 <= patch_addr <= 0x77, f"--addr out of range: {patch_addr:#x}"
+    probe_uid = None
+    if '--probe' in argv:
+        i = argv.index('--probe')
+        probe_uid = argv[i+1]
+        argv = argv[:i] + argv[i+2:]
+    else:
+        import os
+        probe_uid = os.environ.get('WCH_LINK_UID')
     img = open(argv[0],'rb').read()
     base = int(argv[1],0) if len(argv)>1 else 0x08000000
     if patch_addr is not None:
@@ -31,7 +39,7 @@ def main():
         print(f"patched BBADDR01 slot at image offset {idx:#x} -> addr {patch_addr:#04x}", flush=True)
     if len(img)%16: img += b'\xff'*(16-len(img)%16)
     session = ConnectHelper.session_with_chosen_probe(
-        unique_id='A1A48F062680', target_override='stm32h503kbux')
+        unique_id=probe_uid, target_override='stm32h503kbux')
     assert session is not None
     with session:
         t = session.target

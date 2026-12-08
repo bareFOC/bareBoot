@@ -214,7 +214,7 @@ class TestUnifiedIdentityAndAddressing(unittest.TestCase):
             "BAREBOOT_BIN",
             os.path.join(
                 repo_root,
-                "targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c.bin",
+                "platforms/stm32h503/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503.bin",
             ),
         )
         if not os.path.exists(bin_path):

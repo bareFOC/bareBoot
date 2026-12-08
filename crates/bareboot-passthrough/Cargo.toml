@@ -1,0 +1,36 @@
+[package]
+name = "bareboot-passthrough"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Neutral cross-platform bus-passthrough codec, device server and host session"
+
+[features]
+# The core (codec, framer, server, BusAccess) is always no_std and allocation-free.
+default = []
+# std host session, byte-stream generic over std::io::{Read, Write}.
+std = []
+# Cross-platform serial discovery / re-enumeration reconnect (implies std).
+serial = ["std", "dep:serialport"]
+# UDP :7779 datagram framing adapter (implies std).
+udp = ["std"]
+# wasm32 WebSerial adapter; reuses the synchronous framer core.
+# std is enabled so the same stream helpers can be shared with native hosts.
+wasm = ["std", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys"]
+
+[dependencies]
+embedded-io = { version = "0.6", default-features = false }
+serialport = { version = "4.10", optional = true, features = ["usbportinfo-interface"] }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "Serial",
+    "SerialPort",
+    "ReadableStream",
+    "WritableStream",
+    "ReadableStreamDefaultReader",
+    "WritableStreamDefaultWriter",
+] }
+
+[dev-dependencies]

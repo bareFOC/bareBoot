@@ -268,6 +268,7 @@ impl MultiTransportArbiter {
             SoftResetMailbox::BUS_TYPE_I3C => TransportKind::I2c,
             SoftResetMailbox::BUS_TYPE_CAN => TransportKind::Can,
             SoftResetMailbox::BUS_TYPE_UART => TransportKind::Uart,
+            SoftResetMailbox::BUS_TYPE_UART_MULTIBUS => TransportKind::Uart,
             SoftResetMailbox::BUS_TYPE_USB => TransportKind::Usb,
             _ => return None,
         };

@@ -5,7 +5,7 @@ use crate::error::HostError;
 use crate::framing;
 use crate::transport::HostBus;
 
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 
 #[derive(Debug, Clone)]
 pub struct ConnectInfo {
@@ -88,7 +88,7 @@ impl<B: HostBus> FlashSession<B> {
         payload.extend_from_slice(&addr.to_le_bytes());
         payload.extend_from_slice(data);
         let frame = framing::build_frame(commands::RX_BLOCK, &payload)?;
-        let response = self.bus.exchange(&frame, Duration::from_secs(2))?;
+        let response = self.bus.exchange(&frame, Duration::from_secs(5))?;
         let ack_payload = framing::parse_frame(&response, commands::RX_BLOCK)?;
         if ack_payload.len() < 8 {
             return Err(HostError("short RX_BLOCK ACK".to_string()));
@@ -107,7 +107,7 @@ impl<B: HostBus> FlashSession<B> {
             .ok_or_else(|| HostError("not connected".to_string()))?;
         let payload = addr.to_le_bytes();
         let frame = framing::build_frame(commands::REQ_BLOCK, &payload)?;
-        let response = self.bus.exchange(&frame, Duration::from_secs(2))?;
+        let response = self.bus.exchange(&frame, Duration::from_secs(5))?;
         let ack_payload = framing::parse_frame(&response, commands::REQ_BLOCK)?;
         if ack_payload.len() < 8 {
             return Err(HostError("short REQ_BLOCK ACK".to_string()));
@@ -121,7 +121,7 @@ impl<B: HostBus> FlashSession<B> {
 
     pub fn finish(&mut self) -> Result<u32, HostError> {
         let frame = framing::build_frame(commands::RX_EOF, &[])?;
-        let response = self.bus.exchange(&frame, Duration::from_secs(2))?;
+        let response = self.bus.exchange(&frame, Duration::from_secs(5))?;
         let ack_payload = framing::parse_frame(&response, commands::RX_EOF)?;
         if ack_payload.len() < 8 {
             return Err(HostError("short EOF ACK".to_string()));
@@ -131,7 +131,7 @@ impl<B: HostBus> FlashSession<B> {
 
     pub fn complete(&mut self) -> Result<(), HostError> {
         let frame = framing::build_frame(commands::COMPLETE, &[])?;
-        let response = self.bus.exchange(&frame, Duration::from_secs(2))?;
+        let response = self.bus.exchange(&frame, Duration::from_secs(5))?;
         framing::parse_frame(&response, commands::COMPLETE)?;
         Ok(())
     }

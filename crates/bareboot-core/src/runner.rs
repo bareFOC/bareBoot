@@ -20,6 +20,32 @@ use crate::{crc32_update, BootConfig, BootLoopGuard, CoreError, FlashTarget};
 ///
 /// References upstream: `bareBoot/docs/handsfree-app-updates.md` (mailbox
 /// contract), `bareBoot/crates/bareboot-protocol/src/lib.rs` (`SoftResetMailbox`).
+/// UART Multibus variant of [`write_app_handoff_mailbox`]
+/// (uart-multibus-transport task 3.1): hands `(session_addr, session_baud)`
+/// to the app via `dynamic_node_id` + `reserved[0]` under
+/// `BUS_TYPE_UART_MULTIBUS`, all CRC-covered. Session-only state — never a
+/// flash write.
+pub fn write_app_handoff_mailbox_uart_multibus(node_addr: u8, session_baud: u32) {
+    if !(0x08..=0x77).contains(&node_addr) {
+        return;
+    }
+    let mb = bareboot_protocol::SoftResetMailbox::new_uart_multibus(
+        bareboot_protocol::REQUEST_APP,
+        node_addr,
+        session_baud,
+    );
+    // SAFETY: `SoftResetMailbox::ADDRESS` is the naturally aligned 32-byte
+    // cross-reset SRAM slot reserved for the handoff mailbox by the platform's
+    // linker map; the 32-byte volatile write cannot alias the active stack.
+    unsafe {
+        core::ptr::write_volatile(
+            bareboot_protocol::SoftResetMailbox::ADDRESS as *mut bareboot_protocol::SoftResetMailbox,
+            mb,
+        );
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub fn write_app_handoff_mailbox(node_addr: u8, bus_type: u8) {
     if !(0x08..=0x77).contains(&node_addr) {
         return;
@@ -333,17 +359,18 @@ impl<
             journal.init(&mut CommitRegionAdapter(&mut commit_flash)),
             Ok(CommitState::Valid)
         );
-        // Boot-time full-app CRC re-verify is part of the extended integrity
-        // checks (bareboot-diag): size-constrained builds (USB) rely on the
-        // write-time CRC tracking in PagedWriter::flush_page + journal state.
-        #[cfg(feature = "bareboot-diag")]
+        // Boot-time full-app CRC re-verify is opt-in (`boot-crc-verify`):
+        // default builds rely on the MonotonicCommitJournal (`CommitState::Valid`,
+        // written only after write-time CRC verification) plus vector-table
+        // validation, matching Katapult's fast boot path.
+        #[cfg(feature = "boot-crc-verify")]
         let crc_ok = verify_app_crc32(
             &mut app_flash,
             &mut watchdog,
             journal.app_len(),
             journal.app_crc32(),
         );
-        #[cfg(not(feature = "bareboot-diag"))]
+        #[cfg(not(feature = "boot-crc-verify"))]
         let crc_ok = true;
         let app_integrity_ok = commit_valid
             && validate_app_vector_from_flash::<P::Flash, P::Arch>(&mut app_flash, ram_start, ram_end)

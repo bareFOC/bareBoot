@@ -37,8 +37,10 @@ STATE_VALID = 0x42420002
 
 def main():
     app_len = int(sys.argv[1], 0) if len(sys.argv) > 1 else APP_LEN
+    import os
     session = ConnectHelper.session_with_chosen_probe(
-        unique_id="A1A48F062680", target_override="stm32h503kbux"
+        unique_id=os.environ.get("WCH_LINK_UID", "A1A48F062680"),
+        target_override="stm32h503kbux",
     )
     assert session is not None
     with session:

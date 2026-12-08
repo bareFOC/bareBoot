@@ -8,15 +8,16 @@ members = [
     "crates/bareboot-arch-riscv",
     "crates/bareboot-framing",
     "crates/bareboot-engine",
+    "crates/bareboot-passthrough",
     "host/bareboot-client",
 ]
 exclude = [
-    "targets/rp2350-usb",
-    "targets/rp2040-usb",
-    "targets/py32f072",
-    "targets/ch32v203-usb",
-    "targets/nrf52840-usb",
-    "targets/nrf52840-uart",
+    "platforms/stm32h503",
+    "platforms/rp2350",
+    "platforms/rp2040",
+    "platforms/py32f072",
+    "platforms/ch32v203",
+    "platforms/nrf52840",
     "tests/blink-test",
     "tests/flashprobe",
     "tests/standalone-pwriter",
@@ -38,6 +39,7 @@ bareboot-core = { path = "crates/bareboot-core", default-features = false }
 bareboot-arch-cortexm = { path = "crates/bareboot-arch-cortexm" }
 bareboot-arch-riscv = { path = "crates/bareboot-arch-riscv" }
 bareboot-engine = { path = "crates/bareboot-engine" }
+bareboot-passthrough = { path = "crates/bareboot-passthrough", default-features = false }
 
 [profile.release]
 opt-level = "z"

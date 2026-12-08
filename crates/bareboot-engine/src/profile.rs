@@ -23,6 +23,10 @@ pub struct FlashProfile {
     pub can_interface: String,
     #[serde(default = "default_node_id")]
     pub node_id: String,
+    /// UART Multibus session address for the serial-multibus backend
+    /// (`serial-multibus` backend flag, task 4.1): hex string, e.g. "0x30".
+    #[serde(default = "default_multibus_addr")]
+    pub multibus_addr: String,
     #[serde(default = "default_tries")]
     pub tries: usize,
     #[serde(default = "default_timeout")]
@@ -63,6 +67,7 @@ fn default_version() -> u32 { 1 }
 fn default_baud() -> u32 { 115200 }
 fn default_i2c_address() -> String { "0x40".to_string() }
 fn default_node_id() -> String { "0x100".to_string() }
+fn default_multibus_addr() -> String { "0x30".to_string() }
 fn default_tries() -> usize { 5 }
 fn default_timeout() -> u64 { 2 }
 fn default_verify() -> bool { true }
@@ -94,6 +99,7 @@ impl FlashProfile {
                 i2c_address: "0x30".to_string(),
                 can_interface: "can0".to_string(),
                 node_id: "0x100".to_string(),
+                multibus_addr: "0x30".to_string(),
                 tries: 5,
                 timeout_secs: 2,
                 verify: true,
@@ -122,6 +128,7 @@ impl FlashProfile {
                 i2c_address: "0x30".to_string(),
                 can_interface: String::new(),
                 node_id: "0x100".to_string(),
+                multibus_addr: "0x30".to_string(),
                 tries: 5,
                 timeout_secs: 2,
                 verify: true,
@@ -150,6 +157,7 @@ impl FlashProfile {
                 i2c_address: "0x30".to_string(),
                 can_interface: String::new(),
                 node_id: "0x100".to_string(),
+                multibus_addr: "0x30".to_string(),
                 tries: 5,
                 timeout_secs: 2,
                 verify: true,
@@ -178,6 +186,7 @@ impl FlashProfile {
                 i2c_address: "0x30".to_string(),
                 can_interface: "can0".to_string(),
                 node_id: "0x100".to_string(),
+                multibus_addr: "0x30".to_string(),
                 tries: 5,
                 timeout_secs: 2,
                 verify: true,
@@ -206,6 +215,7 @@ impl FlashProfile {
                 i2c_address: "0x30".to_string(),
                 can_interface: String::new(),
                 node_id: "0x30".to_string(),
+                multibus_addr: "0x30".to_string(),
                 tries: 5,
                 timeout_secs: 2,
                 verify: true,
@@ -234,12 +244,13 @@ impl FlashProfile {
                 i2c_address: "0x30".to_string(),
                 can_interface: String::new(),
                 node_id: "0x100".to_string(),
+                multibus_addr: "0x30".to_string(),
                 tries: 5,
                 timeout_secs: 2,
                 verify: true,
                 preserve_nvm: true,
                 mcu_family: "CH32V203-USB".to_string(),
-                target_project: "bareboot-ch32v203-usb".to_string(),
+                target_project: "bareboot-ch32v203".to_string(),
                 can_enabled: false,
                 can_frequency: 1000000,
                 can_pins: "None".to_string(),
@@ -251,6 +262,35 @@ impl FlashProfile {
                 led_pin: "PB12".to_string(),
                 deploy_method: "probe-rs".to_string(),
             },
+            Self {
+                version: 1,
+                name: "UART-Multibus-Segment".to_string(),
+                backend: "serial-multibus".to_string(),
+                firmware: String::new(),
+                serial_device: "/dev/ttyUSB0".to_string(),
+                baud: 115200,
+                i2c_device: String::new(),
+                i2c_address: "0x30".to_string(),
+                can_interface: String::new(),
+                node_id: "0x100".to_string(),
+                multibus_addr: "0x30".to_string(),
+                tries: 5,
+                timeout_secs: 2,
+                verify: true,
+                preserve_nvm: true,
+                mcu_family: "STM32H503".to_string(),
+                target_project: "bareboot".to_string(),
+                can_enabled: false,
+                can_frequency: 1000000,
+                can_pins: "PB8/PB9".to_string(),
+                uart_enabled: true,
+                uart_pins: "PB7/PB6".to_string(),
+                usb_enabled: false,
+                i2c_enabled: false,
+                app_offset: "8KiB (0x08002000)".to_string(),
+                led_pin: "PC13".to_string(),
+                deploy_method: "probe-rs".to_string(),
+            },
         ]
     }
 
@@ -259,7 +299,7 @@ impl FlashProfile {
             return Err("name required".to_string());
         }
         match self.backend.as_str() {
-            "memory" | "serial" | "i2c" | "can" | "android_usb" | "web_serial" => {}
+            "memory" | "serial" | "serial-multibus" | "i2c" | "can" | "android_usb" | "web_serial" => {}
             other => return Err(format!("unknown backend: {other}")),
         }
         Ok(())
@@ -375,6 +415,7 @@ impl Default for FlashProfile {
             i2c_address: default_i2c_address(),
             can_interface: String::new(),
             node_id: default_node_id(),
+                multibus_addr: "0x30".to_string(),
             tries: default_tries(),
             timeout_secs: default_timeout(),
             verify: default_verify(),

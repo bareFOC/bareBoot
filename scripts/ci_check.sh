@@ -14,14 +14,14 @@ note "host tests"
 cargo test -p bareboot-core -p bareboot-framing -p bareboot-protocol || fail=1
 
 # --- 2. Cross-compile sync targets ---
-note "cross-compile stm32h503-i3c (thumbv8m.main-none-eabihf)"
-( cd targets/stm32h503-i3c && BAREBOOT_CONFIG=configs/bareboot-i2c2.cfg cargo build --release ) || fail=1
+note "cross-compile stm32h503 (thumbv8m.main-none-eabihf)"
+( cd platforms/stm32h503 && BAREBOOT_CONFIG=../../configs/stm32h503-i2c2.cfg cargo build --release ) || fail=1
 
 note "cross-compile py32f072 (thumbv6m-none-eabi)"
-( cd targets/py32f072 && cargo build --release ) || fail=1
+( cd platforms/py32f072 && cargo build --release ) || fail=1
 
 # --- 3. Size-regression gate (vs recorded baselines) ---
-# Baselines: stm32h503-i3c (i2c2) and py32f072. Fail if current exceeds baseline.
+# Baselines: stm32h503 (i2c2) and py32f072. Fail if current exceeds baseline.
 check_size() {
     local elf="$1" baseline="$2" name="$3"
     local cur
@@ -32,13 +32,13 @@ check_size() {
         fail=1
     fi
 }
-check_size targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c 12000 stm32h503-i3c
-check_size targets/py32f072/target/thumbv6m-none-eabi/release/bareboot-py32f072 8000 py32f072
+check_size platforms/stm32h503/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503 12000 stm32h503-i2c2
+check_size platforms/py32f072/target/thumbv6m-none-eabi/release/bareboot-py32f072 8000 py32f072
 
 # --- 3b. USB build (must fit the 16 KiB slot) ---
-note "cross-compile stm32h503-i3c USB (host-usb, diag off)"
-( cd targets/stm32h503-i3c && BAREBOOT_CONFIG=configs/bareboot-usb.cfg cargo build --release --no-default-features --features host-usb ) || fail=1
-check_size targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c 16384 stm32h503-usb
+note "cross-compile stm32h503 USB (host-usb, diag off)"
+( cd platforms/stm32h503 && BAREBOOT_CONFIG=../../configs/stm32h503-usb.cfg cargo build --release --no-default-features --features host-usb ) || fail=1
+check_size platforms/stm32h503/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503 16384 stm32h503-usb
 
 # --- 4. Katapult wire-compat (protocol byte test) ---
 note "katapult wire-compat"

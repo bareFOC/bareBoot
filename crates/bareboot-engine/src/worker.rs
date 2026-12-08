@@ -221,11 +221,21 @@ impl WorkerHandles {
                 };
                 #[cfg(target_os = "linux")]
                 {
-                    use bareboot_client::{HostBus, InMemoryBus, SerialBus, I2cBus, SocketCanBus};
+                    use bareboot_client::{HostBus, InMemoryBus, SerialBus, SerialMultibusBus, I2cBus, SocketCanBus};
                     let bus: Box<dyn HostBus> = match profile.backend.as_str() {
                         "memory" => Box::new(InMemoryBus::new_simulated()),
                         "serial" => match SerialBus::new(&profile.serial_device, profile.baud) {
                             Ok(b) => Box::new(b),
+                            Err(e) => {
+                                let _ = event_tx.send(UiEvent::Error { message: e.to_string() });
+                                return;
+                            }
+                        },
+                        "serial-multibus" => match SerialBus::new(&profile.serial_device, profile.baud) {
+                            Ok(sb) => {
+                                let addr = u8::from_str_radix(profile.multibus_addr.trim_start_matches("0x"), 16).unwrap_or(0x30);
+                                Box::new(SerialMultibusBus::new(sb, addr, profile.baud)) as Box<dyn HostBus>
+                            }
                             Err(e) => {
                                 let _ = event_tx.send(UiEvent::Error { message: e.to_string() });
                                 return;

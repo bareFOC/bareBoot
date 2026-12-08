@@ -24,7 +24,7 @@ from pathlib import Path
 DEFAULT_PROBE_PATH = "/dev/hidraw5"
 DEFAULT_BAREBOOT_BIN = str(
     Path(__file__).resolve().parents[1]
-    / "targets/stm32h503-i3c/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503-i3c.bin"
+    / "platforms/stm32h503/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503.bin"
 )
 
 parser = argparse.ArgumentParser(description="Flash BareBoot into STM32H503 Sector 0 via AgentLA SWD.")

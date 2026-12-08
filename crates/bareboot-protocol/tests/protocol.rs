@@ -103,6 +103,34 @@ fn test_fallback_address() {
 }
 
 #[test]
+fn test_uart_multibus_mailbox_session_baud() {
+    // Task 1.2: BUS_TYPE_UART_MULTIBUS = 5, session baud over reserved[0]
+    // (CRC-covered), round-trips through to_bytes/from_bytes.
+    assert_eq!(SoftResetMailbox::BUS_TYPE_UART_MULTIBUS, 5);
+    let mb = SoftResetMailbox::new_uart_multibus(REQUEST_APP, 0x30, 1_000_000);
+    assert_eq!(mb.bus_type, SoftResetMailbox::BUS_TYPE_UART_MULTIBUS);
+    assert_eq!(mb.dynamic_node_id, 0x30);
+    assert_eq!(mb.session_baud(), 1_000_000);
+    assert!(mb.is_valid());
+
+    let decoded = SoftResetMailbox::from_bytes(&mb.to_bytes());
+    assert_eq!(decoded, mb);
+    assert_eq!(decoded.session_baud(), 1_000_000);
+
+    // reserved[0] is inside the CRC32 payload: flipping its low byte (offset
+    // 16 in the 32-byte image) must invalidate the mailbox.
+    let mut corrupted = mb.to_bytes();
+    corrupted[16] ^= 0xFF;
+    assert!(!SoftResetMailbox::from_bytes(&corrupted).is_valid());
+
+    // set_session_baud refreshes the CRC so the new value validates.
+    let mut mb2 = mb.with_session_baud(115_200);
+    mb2.set_session_baud(2_000_000);
+    assert_eq!(mb2.session_baud(), 2_000_000);
+    assert!(mb2.is_valid());
+}
+
+#[test]
 fn test_soft_reset_mailbox_lifecycle() {
     assert_eq!(core::mem::size_of::<SoftResetMailbox>(), 32);
 

@@ -513,6 +513,27 @@ pub trait I2cTargetHal {
     /// Release the bus (peripheral off, pins to analog) + write any
     /// platform handoff state. Called from `prepare_for_jump`.
     fn prepare_for_jump(&mut self);
+    /// `true` once every byte handed to [`I2cTargetHal::write_txdr`] has
+    /// left the peripheral (IRQ-pump HALs stage TX bytes in a ring drained
+    /// by their ISR). Default `true` keeps polled HALs unchanged: for them
+    /// `write_txdr` reaches TXDR synchronously and completeness is tracked
+    /// by the transport's own `tx_pos < tx_len` drain loop.
+    fn tx_drained(&mut self) -> bool {
+        true
+    }
+    /// `true` while the transport may stage another byte via
+    /// [`I2cTargetHal::write_txdr`]. Default: hardware TXIS — the proven
+    /// polled flow control (each `write_txdr` reaches TXDR and clears TXIS
+    /// until the byte shifts out). IRQ-pump HALs override this with staging
+    /// -ring space instead: their ISR drains the ring at wirespeed, so
+    /// gating on HW TXIS would pace staging to one byte per poll cycle and
+    /// let the ISR's empty-pop padding interleave real frame bytes with
+    /// 0xFF filler (bench-proven 2026-12-08). With ring-space gating the
+    /// whole frame is staged up front and the ISR delivers it in FIFO
+    /// order.
+    fn tx_stage_ready(&mut self) -> bool {
+        (self.read_isr() & i2c_isr::TXIS) != 0
+    }
     /// Short spin delay (e.g. post-drain settle). Default: no-op.
     fn spin_delay(&mut self) {}
 }
@@ -647,7 +668,9 @@ impl<H: I2cTargetHal> bareboot_core::BusTransport for I2cTargetTransport<H> {
         }
 
         // Feed bytes for an in-flight master read; pad 0xFF past tx_len.
-        while self.hal.read_isr() & i2c_isr::TXIS != 0 {
+        // Gated on `tx_stage_ready` (HW TXIS for polled HALs, staging-ring
+        // space for IRQ-pump HALs — see the trait hook).
+        while self.hal.tx_stage_ready() {
             let byte = if self.tx_pos < self.tx_len {
                 let b = self.tx_buf[self.tx_pos];
                 self.tx_pos += 1;
@@ -674,9 +697,14 @@ impl<H: I2cTargetHal> bareboot_core::BusTransport for I2cTargetTransport<H> {
 
         if self.hal.read_isr() & i2c_isr::STOPF != 0 {
             self.hal.write_icr(i2c_isr::STOPF);
-            self.hal.flush_txdr();
-            self.tx_pos = self.tx_len;
-            self.tx_idle = true;
+            // Only discard tx_buf if bytes have already been pushed out
+            // (tx_pos > 0). An unsent reply queued by send_tx() (tx_pos == 0)
+            // must survive a trailing STOPF from an earlier 0xFF-padded poll.
+            if self.tx_pos > 0 {
+                self.hal.flush_txdr();
+                self.tx_pos = self.tx_len;
+                self.tx_idle = true;
+            }
             // Bare 0xF0 strobe: keep the boot window alive.
             if self.rx_len == 1 && self.rx_buf[0] == bareboot_protocol::I2C_CMD_ENTER_BOOTLOADER {
                 self.rx_len = 0;
@@ -700,17 +728,38 @@ impl<H: I2cTargetHal> bareboot_core::BusTransport for I2cTargetTransport<H> {
         self.tx_len = len;
         self.tx_pos = 0;
         self.tx_idle = false;
+        // If a dummy 0xFF-padded read poll is mid-transaction on the bus right
+        // now, wait briefly for STOP (BUSY=0) so we do not push the reply
+        // mid-frame where the host would discard a torn frame.
+        let mut spins = 0u32;
+        while (self.hal.read_isr() & i2c_isr::BUSY) != 0 && spins < 10_000 {
+            spins += 1;
+        }
+        // Clear any stale STOPF from host read-polling while the runner was
+        // busy (e.g. erasing/programming flash in NOSTRETCH mode); otherwise the
+        // next poll_rx() would see that old STOPF and flush_txdr() this reply.
+        self.hal.write_icr(i2c_isr::STOPF);
         self.hal.flush_txdr();
         Ok(())
     }
 
     fn tx_idle(&self) -> bool {
+        // `tx_idle` maps to `&self` by trait; the IRQ-pump HAL's drained
+        // state lives behind its own `&mut` accessor, so the runner's drain
+        // gate keys off `tx_idle` (set by the push loops) plus
+        // `wait_tx_drain`'s `tx_drained()` spin below. Polled HALs report
+        // drained immediately (default), preserving prior behavior exactly.
         self.tx_idle
     }
 
     fn wait_tx_drain(&mut self) {
+        // Single bounded spin budget shared by the polled push loop and the
+        // IRQ-pump drain gate: polled HALs report `tx_drained() == true`, so
+        // their behavior is unchanged; IRQ-pump HALs also hold the wait until
+        // their ISR staging ring empties into TXDR (returning earlier could
+        // truncate the reply at `prepare_for_jump`).
         let mut spins: u32 = 0;
-        while self.tx_pos < self.tx_len && spins < 2_000_000 {
+        while spins < 2_000_000 && (self.tx_pos < self.tx_len || !self.hal.tx_drained()) {
             if self.iwdg_active {
                 self.hal.feed_watchdog();
             }
@@ -935,6 +984,520 @@ impl<A: bareboot_core::BusTransport, B: bareboot_core::BusTransport> bareboot_co
         } else {
             self.a.prepare_for_jump();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UART Multibus transport (uart-multibus-transport tasks 1.3, 1.4, 3.1)
+// ---------------------------------------------------------------------------
+
+/// UP-pin drive mode for the split two-wire UART Multibus profile.
+///
+/// `RxIdle` is a floating input with the internal pull-up **off** (parallel
+/// internal pull-ups collapse the shared $V_{OL}$); `TxOpenDrain` is used
+/// only for discovery replies; `TxPushPull` for unicast replies at low /
+/// medium slew. References: `reports/uart_multibus_transport_assessment.md`
+/// section 2.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusDriveMode {
+    RxIdle,
+    TxOpenDrain,
+    TxPushPull,
+}
+
+/// Whether a multibus node is currently running the bootloader or the app;
+/// reported in discovery replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultibusNodeState {
+    Bootloader,
+    Application,
+}
+
+impl MultibusNodeState {
+    pub fn state_byte(&self) -> u8 {
+        match self {
+            MultibusNodeState::Bootloader => bareboot_protocol::multibus::control::NODE_STATE_BOOTLOADER,
+            MultibusNodeState::Application => bareboot_protocol::multibus::control::NODE_STATE_APP,
+        }
+    }
+}
+
+/// Hardware hooks for [`UartMultibusTransport`]: USART byte I/O plus UP-pin
+/// mode switching and baud control. Implementations touch only
+/// registers/GPIO (see the STM32H503 target HAL in
+/// `bareBoot/targets/stm32h503-i3c`).
+pub trait UartMultibusHal {
+    /// Switch the UP pin to `mode` (floating input / open-drain AF /
+    /// push-pull AF). Internal pull-ups on UP must stay off in every mode.
+    fn set_tx_mode(&mut self, mode: BusDriveMode);
+    /// Switch the USART baud rate (boot tier is 115200; session-only).
+    fn set_baud(&mut self, baud: u32);
+    /// Non-blocking RX: `Some(byte)` when a byte is available.
+    fn try_read_byte(&mut self) -> Option<u8>;
+    /// Blocking TX of one byte (waits for TX-ready internally).
+    fn write_byte_blocking(&mut self, byte: u8);
+    /// Wait until the last byte has fully left the pin (TC, never TXE).
+    fn wait_tx_complete(&mut self);
+    /// Clear sticky RX line errors (PE/FE/NE/ORE class) so they cannot
+    /// wedge the receiver.
+    fn clear_rx_errors(&mut self);
+    /// Commissioning-only hook: persist `addr` to the board's static-address
+    /// slot (`BBADDR01`). Called only for `ASSIGN_ADDR` with `persist=1`;
+    /// default is a no-op (volatile addressing is the default).
+    fn persist_session_addr(&mut self, _addr: u8) {}
+}
+
+/// Guarded dual-mode UART Multibus `BusTransport` over a [`UartMultibusHal`].
+///
+/// Reception is envelope-first: enveloped frames are always accepted
+/// (channel 0 handled internally, channel 1 payloads surfaced bare to the
+/// bootloader engine, channel 2 ignored in the bootloader). Raw Katapult
+/// frames are accepted only under the three sticky guards of assessment
+/// section 5.2: a raw `CONNECT` after >=5 ms of DOWN silence latches direct
+/// mode, and the first valid envelope (`Frame` or a LEN-skipped foreign
+/// frame) permanently locks raw mode out for the rest of the boot. Replies
+/// mirror the framing of the request that triggered them. Drive sequencing:
+/// open-drain only for discovery replies, push-pull for unicast, TC poll,
+/// and back to floating `RxIdle` immediately after every transmission.
+pub struct UartMultibusTransport<H: UartMultibusHal> {
+    hal: H,
+    parser: bareboot_protocol::multibus::EnvelopeParser,
+    own_addr: u8,
+    node_uid: u64,
+    node_state: MultibusNodeState,
+    muted: bool,
+    raw_latched: bool,
+    envelope_seen: bool,
+    silence_ms: u32,
+    idle_timeout_ms: u32,
+    raw_buf: [u8; MAX_FRAME_BYTES],
+    raw_len: usize,
+    raw_idle_ms: u32,
+    baud: u32,
+    pending_baud: Option<u32>,
+    pending_baud_ms: u32,
+    revert_ms: Option<u32>,
+    last_persist_request: Option<u8>,
+}
+
+impl<H: UartMultibusHal> UartMultibusTransport<H> {
+    /// Create a transport at the 115200 boot baud with a 50 ms idle timeout.
+    pub fn new(hal: H, own_addr: u8, node_uid: u64, node_state: MultibusNodeState) -> Self {
+        Self::with_idle_timeout(hal, own_addr, node_uid, node_state, 50)
+    }
+
+    pub fn with_idle_timeout(
+        hal: H,
+        own_addr: u8,
+        node_uid: u64,
+        node_state: MultibusNodeState,
+        idle_timeout_ms: u32,
+    ) -> Self {
+        Self {
+            hal,
+            parser: bareboot_protocol::multibus::EnvelopeParser::new(own_addr, idle_timeout_ms),
+            own_addr,
+            node_uid,
+            node_state,
+            muted: own_addr == bareboot_protocol::multibus::ADDR_UNASSIGNED,
+            raw_latched: false,
+            envelope_seen: false,
+            silence_ms: 0,
+            idle_timeout_ms,
+            raw_buf: [0; MAX_FRAME_BYTES],
+            raw_len: 0,
+            raw_idle_ms: 0,
+            baud: bareboot_protocol::multibus::BOOT_BAUD,
+            pending_baud: None,
+            pending_baud_ms: 0,
+            revert_ms: None,
+            last_persist_request: None,
+        }
+    }
+
+    pub fn hal(&mut self) -> &mut H {
+        &mut self.hal
+    }
+
+    /// Shared view of the HAL (inspection between polls).
+    pub fn hal_ref(&self) -> &H {
+        &self.hal
+    }
+
+    pub fn own_addr(&self) -> u8 {
+        self.own_addr
+    }
+
+    /// Adopt a new session address (also re-targets the envelope parser).
+    pub fn set_own_addr(&mut self, addr: u8) {
+        self.own_addr = addr;
+        self.parser.set_own_addr(addr);
+        if addr == bareboot_protocol::multibus::ADDR_UNASSIGNED {
+            self.muted = true;
+        }
+    }
+
+    pub fn node_uid(&self) -> u64 {
+        self.node_uid
+    }
+
+    pub fn baud(&self) -> u32 {
+        self.baud
+    }
+
+    /// `true` once direct (raw) mode has been latched by a guarded CONNECT.
+    pub fn is_raw_latched(&self) -> bool {
+        self.raw_latched
+    }
+
+    /// `true` once any valid envelope has been observed this boot (raw mode
+    /// is then permanently locked out for the boot).
+    pub fn envelope_lockout(&self) -> bool {
+        self.envelope_seen
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// The most recent `persist=1` ASSIGN_ADDR target, if any.
+    pub fn take_persist_request(&mut self) -> Option<u8> {
+        self.last_persist_request.take()
+    }
+
+    fn send_envelope(&mut self, addr: u8, ctrl_byte: u8, payload: &[u8], mode: BusDriveMode) {
+        use bareboot_protocol::multibus::{encode_envelope, MAX_ENVELOPE_FRAME_BYTES};
+        let mut frame = [0u8; MAX_ENVELOPE_FRAME_BYTES];
+        let Ok(n) = encode_envelope(addr, ctrl_byte, payload, &mut frame) else {
+            return;
+        };
+        self.hal.set_tx_mode(mode);
+        for &b in &frame[..n] {
+            self.hal.write_byte_blocking(b);
+        }
+        self.hal.wait_tx_complete();
+        self.hal.set_tx_mode(BusDriveMode::RxIdle);
+    }
+
+    /// Channel-0 handling. Returns `true` when this node participated
+    /// (replied, changed state, or is the broadcast target), which the
+    /// caller surfaces as bus activity.
+    fn handle_control(&mut self, frame_addr: u8, payload: &[u8]) -> bool {
+        use bareboot_protocol::multibus::control as c;
+        use bareboot_protocol::multibus::{ctrl, CHANNEL_CONTROL};
+        let Some(&opcode) = payload.first() else {
+            return false;
+        };
+        match opcode {
+            c::DISC_UNMUTE => {
+                let mode = payload.get(1).copied().unwrap_or(0);
+                if mode == 1 || self.own_addr == bareboot_protocol::multibus::ADDR_UNASSIGNED {
+                    self.muted = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            c::DISC_BRANCH => {
+                let Some((lo, hi)) = c::parse_disc_branch(payload) else {
+                    return false;
+                };
+                if self.muted || self.node_uid < lo || self.node_uid > hi {
+                    return false;
+                }
+                let mut reply = [0u8; 16];
+                let Ok(n) = c::build_disc_branch_reply(self.node_uid, self.node_state.state_byte(), &mut reply) else {
+                    return false;
+                };
+                self.send_envelope(
+                    self.own_addr,
+                    ctrl(CHANNEL_CONTROL, true),
+                    &reply[..n],
+                    BusDriveMode::TxOpenDrain,
+                );
+                true
+            }
+            c::ASSIGN_ADDR => {
+                let Some((uid, new_addr, persist)) = c::parse_assign_addr(payload) else {
+                    return false;
+                };
+                if uid != self.node_uid || !bareboot_protocol::multibus::is_session_addr(new_addr) {
+                    return false;
+                }
+                self.set_own_addr(new_addr);
+                self.muted = true;
+                if persist {
+                    self.last_persist_request = Some(new_addr);
+                    self.hal.persist_session_addr(new_addr);
+                }
+                let mut reply = [0u8; 16];
+                let Ok(n) = c::build_assign_addr_reply(uid, new_addr, 0, &mut reply) else {
+                    return false;
+                };
+                self.send_envelope(new_addr, ctrl(CHANNEL_CONTROL, true), &reply[..n], BusDriveMode::TxPushPull);
+                true
+            }
+            c::SET_BAUD => {
+                let Some(baud) = c::parse_set_baud(payload) else {
+                    return false;
+                };
+                if baud == 0 || baud > bareboot_protocol::multibus::MAX_BAUD {
+                    return false;
+                }
+                // Broadcast SET_BAUD is strictly no-ACK (simultaneous ACKs
+                // would collide on UP by construction); unicast may ACK at
+                // the old baud before switching.
+                if frame_addr != bareboot_protocol::multibus::ADDR_BROADCAST {
+                    let mut reply = [0u8; 8];
+                    if let Ok(n) = c::build_set_baud(baud, &mut reply) {
+                        self.send_envelope(
+                            self.own_addr,
+                            ctrl(CHANNEL_CONTROL, true),
+                            &reply[..n],
+                            BusDriveMode::TxPushPull,
+                        );
+                    }
+                }
+                self.pending_baud = Some(baud);
+                self.pending_baud_ms = bareboot_protocol::multibus::BAUD_COMMIT_DELAY_MS;
+                true
+            }
+            c::EMERGENCY_SILENCE => {
+                let target = payload.get(1).copied().unwrap_or(bareboot_protocol::multibus::ADDR_BROADCAST);
+                if target != bareboot_protocol::multibus::ADDR_BROADCAST && target != self.own_addr {
+                    return false;
+                }
+                // Jammed-uplink recovery: DOWN stays live precisely so this
+                // can force UP back to floating and abort the session.
+                self.hal.set_tx_mode(BusDriveMode::RxIdle);
+                self.parser.reset();
+                self.raw_len = 0;
+                self.raw_latched = false;
+                true
+            }
+            c::PING => {
+                let mut reply = [0u8; 16];
+                let Ok(n) = c::build_ping_reply(self.node_uid, self.node_state.state_byte(), self.own_addr, &mut reply) else {
+                    return false;
+                };
+                self.send_envelope(
+                    self.own_addr,
+                    ctrl(CHANNEL_CONTROL, true),
+                    &reply[..n],
+                    BusDriveMode::TxPushPull,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Feed one byte into the raw Katapult candidate/session buffer.
+    /// Returns `Some(len)` when a frame was surfaced into `out`.
+    fn feed_raw_byte(&mut self, byte: u8, out: &mut [u8]) -> Option<usize> {
+        if self.raw_len >= self.raw_buf.len() {
+            self.raw_buf.copy_within(1..self.raw_len, 0);
+            self.raw_len -= 1;
+        }
+        self.raw_buf[self.raw_len] = byte;
+        self.raw_len += 1;
+        match bareboot_protocol::scan(&self.raw_buf[..self.raw_len]) {
+            bareboot_protocol::FrameParse::Complete { frame_len, command, .. } => {
+                let n = frame_len.min(out.len());
+                out[..n].copy_from_slice(&self.raw_buf[..n]);
+                self.raw_len = 0;
+                if self.raw_latched {
+                    Some(n)
+                } else if command == bareboot_protocol::commands::CONNECT {
+                    // Guard 3: only a raw CONNECT may latch direct mode.
+                    self.raw_latched = true;
+                    Some(n)
+                } else {
+                    // Stray raw command (e.g. the inner payload of a foreign
+                    // envelope after a mid-frame reboot): never surfaced.
+                    None
+                }
+            }
+            bareboot_protocol::FrameParse::Invalid { drop } => {
+                let d = drop.min(self.raw_len);
+                self.raw_buf.copy_within(d..self.raw_len, 0);
+                self.raw_len -= d;
+                None
+            }
+            bareboot_protocol::FrameParse::NeedMore => None,
+        }
+    }
+
+    /// Act on an envelope-parser event; `Some(event)` when poll_rx should
+    /// return that event immediately.
+    fn on_envelope_event(
+        &mut self,
+        ev: bareboot_protocol::multibus::EnvelopeEvent,
+        out: &mut [u8],
+    ) -> Option<bareboot_core::PollEvent> {
+        use bareboot_core::PollEvent;
+        use bareboot_protocol::multibus::{
+            ctrl_channel, CHANNEL_BAREBOOT, CHANNEL_CONTROL,
+        };
+        match ev {
+            bareboot_protocol::multibus::EnvelopeEvent::Frame => {
+                // Sticky guard 2: any valid envelope locks raw mode out for
+                // the rest of the boot; a valid envelope at a switched baud
+                // also satisfies the baud-revert watchdog.
+                self.envelope_seen = true;
+                self.raw_latched = false;
+                self.revert_ms = None;
+                let addr = self.parser.addr();
+                let ctrl_byte = self.parser.ctrl();
+                let mut payload = [0u8; bareboot_protocol::multibus::MAX_ENVELOPE_PAYLOAD];
+                let plen = self.parser.payload().len();
+                payload[..plen].copy_from_slice(self.parser.payload());
+                match ctrl_channel(ctrl_byte) {
+                    CHANNEL_CONTROL => {
+                        if self.handle_control(addr, &payload[..plen]) {
+                            Some(PollEvent::BusActivity)
+                        } else {
+                            None
+                        }
+                    }
+                    CHANNEL_BAREBOOT => {
+                        if addr == bareboot_protocol::multibus::ADDR_BROADCAST {
+                            None // broadcast is control-only
+                        } else {
+                            let n = plen.min(out.len());
+                            out[..n].copy_from_slice(&payload[..n]);
+                            Some(PollEvent::Frame(n))
+                        }
+                    }
+                    _ => None, // channel 2 (app) is untouched in the bootloader
+                }
+            }
+            bareboot_protocol::multibus::EnvelopeEvent::Skipped => {
+                self.envelope_seen = true;
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<H: UartMultibusHal> bareboot_core::BusTransport for UartMultibusTransport<H> {
+    fn poll_rx(&mut self, buf: &mut [u8]) -> bareboot_core::PollEvent {
+        use bareboot_core::PollEvent;
+        loop {
+            let Some(byte) = self.hal.try_read_byte() else {
+                break;
+            };
+            let pre_silence = self.silence_ms;
+            self.silence_ms = 0;
+            self.raw_idle_ms = 0;
+            // Byte dispatch: mid-envelope bytes always go to the parser;
+            // mid-raw-frame bytes always go to the raw buffer. At a frame
+            // boundary, 0x55 starts an envelope, a latched raw session
+            // continues raw, and otherwise only a post-idle 0x01 may start
+            // a raw candidate (guards 1+3, envelope lockout guard 2).
+            if !self.parser.is_hunting() {
+                let ev = self.parser.feed(byte);
+                if let Some(event) = self.on_envelope_event(ev, buf) {
+                    return event;
+                }
+            } else if self.raw_len > 0 {
+                if let Some(n) = self.feed_raw_byte(byte, buf) {
+                    return PollEvent::Frame(n);
+                }
+            } else if byte == bareboot_protocol::multibus::ENVELOPE_PREAMBLE[0] {
+                let ev = self.parser.feed(byte);
+                if let Some(event) = self.on_envelope_event(ev, buf) {
+                    return event;
+                }
+            } else if self.raw_latched {
+                if let Some(n) = self.feed_raw_byte(byte, buf) {
+                    return PollEvent::Frame(n);
+                }
+            } else if byte == bareboot_protocol::HEADER[0]
+                && pre_silence >= bareboot_protocol::multibus::RAW_LATCH_MIN_SILENCE_MS
+                && !self.envelope_seen
+            {
+                if let Some(n) = self.feed_raw_byte(byte, buf) {
+                    return PollEvent::Frame(n);
+                }
+            }
+            // else: garbage / locked-out raw byte — silently discarded.
+        }
+        PollEvent::None
+    }
+
+    fn send_tx(&mut self, frame: &[u8]) -> Result<(), bareboot_core::CoreError> {
+        if self.raw_latched {
+            // Direct mode: bare Katapult reply, mirroring the raw request.
+            self.hal.set_tx_mode(BusDriveMode::TxPushPull);
+            for &b in frame {
+                self.hal.write_byte_blocking(b);
+            }
+            self.hal.wait_tx_complete();
+            self.hal.set_tx_mode(BusDriveMode::RxIdle);
+            Ok(())
+        } else {
+            use bareboot_protocol::multibus::{ctrl, CHANNEL_BAREBOOT};
+            if frame.len() > bareboot_protocol::multibus::MAX_CHANNEL1_PAYLOAD {
+                return Err(bareboot_core::CoreError::Transport);
+            }
+            self.send_envelope(
+                self.own_addr,
+                ctrl(CHANNEL_BAREBOOT, true),
+                frame,
+                BusDriveMode::TxPushPull,
+            );
+            Ok(())
+        }
+    }
+
+    fn tx_idle(&self) -> bool {
+        true // send_tx is fully synchronous (TC-polled) in this transport
+    }
+
+    fn on_tick_1ms(&mut self) {
+        self.silence_ms = self.silence_ms.saturating_add(1);
+        self.parser.on_tick_1ms();
+        if self.raw_len > 0 {
+            self.raw_idle_ms += 1;
+            if self.raw_idle_ms >= self.idle_timeout_ms {
+                self.raw_len = 0;
+                self.raw_idle_ms = 0;
+            }
+        }
+        if self.pending_baud.is_some() {
+            self.pending_baud_ms = self.pending_baud_ms.saturating_sub(1);
+            if self.pending_baud_ms == 0 {
+                let baud = self.pending_baud.take().unwrap();
+                self.baud = baud;
+                self.hal.set_baud(baud);
+                if baud != bareboot_protocol::multibus::BOOT_BAUD {
+                    self.revert_ms = Some(bareboot_protocol::multibus::BAUD_REVERT_WINDOW_MS);
+                }
+            }
+        } else if let Some(remaining) = self.revert_ms {
+            let left = remaining.saturating_sub(1);
+            if left == 0 {
+                // No valid envelope at the switched baud within the window:
+                // revert to the discovery tier, retaining the address.
+                self.revert_ms = None;
+                self.baud = bareboot_protocol::multibus::BOOT_BAUD;
+                self.hal.set_baud(self.baud);
+            } else {
+                self.revert_ms = Some(left);
+            }
+        }
+    }
+
+    fn wait_tx_drain(&mut self) {
+        self.hal.wait_tx_complete();
+        self.hal.set_tx_mode(BusDriveMode::RxIdle);
+    }
+
+    fn prepare_for_jump(&mut self) {
+        self.hal.set_tx_mode(BusDriveMode::RxIdle);
+        self.hal.clear_rx_errors();
     }
 }
 
@@ -1535,5 +2098,467 @@ mod tests {
         m.prepare_for_jump();
         assert!(m.b.prepared);
         assert!(!m.a.prepared);
+    }
+}
+
+// ---- UART Multibus transport (mock HAL; tasks 1.3, 1.4, 3.1) ----
+
+#[cfg(test)]
+mod multibus_tests {
+    extern crate std;
+
+    use super::*;
+    use bareboot_core::{BusTransport, PollEvent};
+    use bareboot_protocol::multibus::{control as mc, scan_envelope, EnvelopeParse};
+    use bareboot_protocol::multibus::encode_envelope;
+    use bareboot_protocol::{commands, encode_frame, responses};
+    use std::vec::Vec;
+
+    const ME: u8 = 0x30;
+    const OTHER: u8 = 0x31;
+    const UID: u64 = 0xDEAD_BEEF_CAFE_F00D;
+
+    struct MockMultibusHal {
+        rx: [u8; 2048],
+        rx_len: usize,
+        rx_pos: usize,
+        tx: [u8; 2048],
+        tx_len: usize,
+        modes: [BusDriveMode; 64],
+        modes_len: usize,
+        bauds: [u32; 16],
+        bauds_len: usize,
+        persists: [u8; 8],
+        persists_len: usize,
+    }
+
+    impl MockMultibusHal {
+        fn new() -> Self {
+            Self {
+                rx: [0; 2048],
+                rx_len: 0,
+                rx_pos: 0,
+                tx: [0; 2048],
+                tx_len: 0,
+                modes: [BusDriveMode::RxIdle; 64],
+                modes_len: 0,
+                bauds: [0; 16],
+                bauds_len: 0,
+                persists: [0; 8],
+                persists_len: 0,
+            }
+        }
+        fn queue(&mut self, data: &[u8]) {
+            self.rx[self.rx_len..self.rx_len + data.len()].copy_from_slice(data);
+            self.rx_len += data.len();
+        }
+        fn mode_seq(&self) -> &[BusDriveMode] {
+            &self.modes[..self.modes_len]
+        }
+        fn clear_logs(&mut self) {
+            self.tx_len = 0;
+            self.modes_len = 0;
+        }
+    }
+
+    impl UartMultibusHal for MockMultibusHal {
+        fn set_tx_mode(&mut self, mode: BusDriveMode) {
+            self.modes[self.modes_len] = mode;
+            self.modes_len += 1;
+        }
+        fn set_baud(&mut self, baud: u32) {
+            self.bauds[self.bauds_len] = baud;
+            self.bauds_len += 1;
+        }
+        fn try_read_byte(&mut self) -> Option<u8> {
+            if self.rx_pos < self.rx_len {
+                let b = self.rx[self.rx_pos];
+                self.rx_pos += 1;
+                Some(b)
+            } else {
+                None
+            }
+        }
+        fn write_byte_blocking(&mut self, byte: u8) {
+            self.tx[self.tx_len] = byte;
+            self.tx_len += 1;
+        }
+        fn wait_tx_complete(&mut self) {}
+        fn clear_rx_errors(&mut self) {}
+        fn persist_session_addr(&mut self, addr: u8) {
+            self.persists[self.persists_len] = addr;
+            self.persists_len += 1;
+        }
+    }
+
+    fn kata(cmd: u8, payload: &[u8]) -> Vec<u8> {
+        let mut buf = [0u8; MAX_FRAME_BYTES];
+        let n = encode_frame(cmd, payload, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn wire(addr: u8, ctrl_byte: u8, payload: &[u8]) -> Vec<u8> {
+        let mut buf = [0u8; bareboot_protocol::multibus::MAX_ENVELOPE_FRAME_BYTES];
+        let n = encode_envelope(addr, ctrl_byte, payload, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn transport(hal: MockMultibusHal, addr: u8) -> UartMultibusTransport<MockMultibusHal> {
+        UartMultibusTransport::new(hal, addr, UID, MultibusNodeState::Bootloader)
+    }
+
+    fn tick_n<H: UartMultibusHal>(t: &mut UartMultibusTransport<H>, n: u32) {
+        for _ in 0..n {
+            t.on_tick_1ms();
+        }
+    }
+
+    #[test]
+    fn reply_to_me_surfaces_bare_and_wraps_reply_pushpull() {
+        let inner = kata(commands::CONNECT, &[]);
+        let mut hal = MockMultibusHal::new();
+        hal.queue(&wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &inner));
+        let mut t = transport(hal, ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), PollEvent::Frame(inner.len()));
+        assert_eq!(&out[..inner.len()], inner.as_slice());
+        assert_eq!(t.hal().modes_len, 0);
+
+        let ack = kata(responses::ACK, &[0x11, 0, 0, 0]);
+        t.send_tx(&ack).unwrap();
+        assert_eq!(
+            t.hal().mode_seq(),
+            &[BusDriveMode::TxPushPull, BusDriveMode::RxIdle]
+        );
+        match scan_envelope(&t.hal_ref().tx[..t.hal_ref().tx_len]) {
+            EnvelopeParse::Complete { addr, ctrl, payload_len, payload_offset, .. } => {
+                assert_eq!(addr, ME);
+                assert_eq!(bareboot_protocol::multibus::ctrl_channel(ctrl), bareboot_protocol::multibus::CHANNEL_BAREBOOT);
+                assert!(bareboot_protocol::multibus::ctrl_dir(ctrl));
+                assert_eq!(
+                    &t.hal().tx[payload_offset..payload_offset + payload_len],
+                    ack.as_slice()
+                );
+            }
+            other => panic!("expected enveloped reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn foreign_frame_is_silent_and_never_drives_up() {
+        // Payload embeds a fake preamble addressed to us plus a Katapult
+        // frame: pure LEN-skip must pass it by untouched.
+        let inner = kata(commands::RX_BLOCK, &[0u8; 8]);
+        let mut payload = std::vec![0x55u8, 0xA5, ME, 0x10];
+        payload.extend_from_slice(&inner);
+        let mut hal = MockMultibusHal::new();
+        hal.queue(&wire(OTHER, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &payload));
+        let mut t = transport(hal, ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), PollEvent::None);
+        assert_eq!(t.hal().tx_len, 0);
+        assert_eq!(t.hal().modes_len, 0);
+
+        // Our own frame right after still surfaces.
+        let mine = kata(commands::CONNECT, &[]);
+        t.hal().queue(&wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &mine));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::Frame(mine.len()));
+    }
+
+    #[test]
+    fn wrong_node_garbage_and_bad_crc_resync() {
+        let mut bad = wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &[1, 2, 3, 4]);
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF; // corrupt outer CRC
+        let good_inner = kata(commands::CONNECT, &[]);
+        let mut hal = MockMultibusHal::new();
+        hal.queue(&[0x00, 0xFF, 0x55, 0x12, 0x99]); // garbage incl. broken preamble
+        hal.queue(&bad);
+        hal.queue(&wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &good_inner));
+        let mut t = transport(hal, ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), PollEvent::Frame(good_inner.len()));
+        assert_eq!(&out[..good_inner.len()], good_inner.as_slice());
+        assert_eq!(t.hal().tx_len, 0);
+    }
+
+    #[test]
+    fn raw_solo_connect_after_idle_latches_direct_mode() {
+        let mut hal = MockMultibusHal::new();
+        hal.queue(&kata(commands::CONNECT, &[]));
+        let mut t = transport(hal, ME);
+        // >=5 ms of DOWN silence before the raw CONNECT.
+        tick_n(&mut t, 6);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        let ev = t.poll_rx(&mut out);
+        assert!(matches!(ev, PollEvent::Frame(_)), "got {ev:?}");
+        assert!(t.is_raw_latched());
+
+        t.hal().clear_logs();
+        let ack = kata(responses::ACK, &[0x11, 0, 0, 0]);
+        t.send_tx(&ack).unwrap();
+        // Raw request -> bare reply, push-pull then floating.
+        assert_eq!(&t.hal_ref().tx[..t.hal_ref().tx_len], ack.as_slice());
+        assert_eq!(
+            t.hal().mode_seq(),
+            &[BusDriveMode::TxPushPull, BusDriveMode::RxIdle]
+        );
+    }
+
+    #[test]
+    fn mid_frame_reboot_inner_frame_rejected_byte_for_byte() {
+        // Simulated reboot mid-envelope: a fresh transport (silence = 0)
+        // sees only the inner Katapult bytes of a foreign flash block.
+        // RX_BLOCK inner frame, short silence: rejected, nothing sent.
+        let inner = kata(commands::RX_BLOCK, &[0x40, 0u8, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut hal = MockMultibusHal::new();
+        hal.queue(&inner);
+        let mut t = transport(hal, ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), PollEvent::None);
+        assert!(!t.is_raw_latched());
+        assert_eq!(t.hal().tx_len, 0);
+        assert_eq!(t.hal().modes_len, 0);
+
+        // Even with >=5 ms of silence, a non-CONNECT raw frame never latches.
+        let mut hal2 = MockMultibusHal::new();
+        hal2.queue(&inner);
+        let mut t2 = transport(hal2, ME);
+        tick_n(&mut t2, 10);
+        assert_eq!(t2.poll_rx(&mut out), PollEvent::None);
+        assert!(!t2.is_raw_latched());
+        assert_eq!(t2.hal().tx_len, 0);
+
+        // A raw CONNECT with <5 ms preceding silence is also rejected.
+        let mut hal3 = MockMultibusHal::new();
+        hal3.queue(&kata(commands::CONNECT, &[]));
+        let mut t3 = transport(hal3, ME);
+        assert_eq!(t3.poll_rx(&mut out), PollEvent::None);
+        assert!(!t3.is_raw_latched());
+        assert_eq!(t3.hal().tx_len, 0);
+    }
+
+    #[test]
+    fn envelope_lockout_is_sticky_and_envelope_always_accepted() {
+        // A skipped foreign envelope observed this boot locks raw mode out.
+        let mut hal = MockMultibusHal::new();
+        hal.queue(&wire(OTHER, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &kata(commands::CONNECT, &[])));
+        let mut t = transport(hal, ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert_eq!(t.poll_rx(&mut out), PollEvent::None);
+        assert!(t.envelope_lockout());
+
+        tick_n(&mut t, 10);
+        t.hal().queue(&kata(commands::CONNECT, &[]));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::None);
+        assert!(!t.is_raw_latched());
+        assert_eq!(t.hal().tx_len, 0);
+
+        // Envelopes remain accepted after the lockout.
+        let inner = kata(commands::CONNECT, &[]);
+        t.hal().queue(&wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &inner));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::Frame(inner.len()));
+    }
+
+    #[test]
+    fn envelope_after_raw_takes_over_and_locks_out_raw() {
+        let mut t = transport(MockMultibusHal::new(), ME);
+        tick_n(&mut t, 6);
+        t.hal().queue(&kata(commands::CONNECT, &[]));
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        assert!(matches!(t.poll_rx(&mut out), PollEvent::Frame(_)));
+        assert!(t.is_raw_latched());
+
+        // Envelope arrives mid-raw-session: accepted, supersedes raw mode.
+        let inner = kata(commands::CONNECT, &[]);
+        t.hal().queue(&wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &inner));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::Frame(inner.len()));
+        assert!(!t.is_raw_latched());
+        assert!(t.envelope_lockout());
+    }
+
+    #[test]
+    fn channel0_discovery_open_drain_reply() {
+        let mut t = transport(MockMultibusHal::new(), bareboot_protocol::multibus::ADDR_UNASSIGNED);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        // DISC_UNMUTE mode 0 (all-unassigned): participates, no reply.
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &[mc::DISC_UNMUTE, 0],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        assert!(!t.is_muted());
+        assert_eq!(t.hal().tx_len, 0);
+
+        // DISC_BRANCH covering our UID: open-drain reply {uid, state}.
+        let mut payload = [0u8; 32];
+        let n = mc::build_disc_branch(0, u64::MAX, &mut payload).unwrap();
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &payload[..n],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        assert_eq!(
+            t.hal().mode_seq(),
+            &[BusDriveMode::TxOpenDrain, BusDriveMode::RxIdle]
+        );
+        match scan_envelope(&t.hal_ref().tx[..t.hal_ref().tx_len]) {
+            EnvelopeParse::Complete { ctrl, payload_len, payload_offset, .. } => {
+                assert_eq!(bareboot_protocol::multibus::ctrl_channel(ctrl), bareboot_protocol::multibus::CHANNEL_CONTROL);
+                assert_eq!(
+                    mc::parse_disc_branch_reply(
+                        &t.hal().tx[payload_offset..payload_offset + payload_len]
+                    ),
+                    Some((UID, mc::NODE_STATE_BOOTLOADER))
+                );
+            }
+            other => panic!("expected discovery reply, got {other:?}"),
+        }
+
+        // Out-of-range branch: silent.
+        t.hal().clear_logs();
+        let n = mc::build_disc_branch(0, 1, &mut payload).unwrap();
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &payload[..n],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::None);
+        assert_eq!(t.hal().tx_len, 0);
+        assert_eq!(t.hal().modes_len, 0);
+    }
+
+    #[test]
+    fn channel0_assign_addr_moves_and_persists_hook() {
+        let mut t = transport(MockMultibusHal::new(), bareboot_protocol::multibus::ADDR_UNASSIGNED);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        let mut payload = [0u8; 16];
+        let n = mc::build_assign_addr(UID, 0x42, true, &mut payload).unwrap();
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &payload[..n],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        assert_eq!(t.own_addr(), 0x42);
+        assert!(t.is_muted());
+        assert_eq!(&t.hal_ref().persists[..t.hal_ref().persists_len], &[0x42]);
+        assert_eq!(t.take_persist_request(), Some(0x42));
+        match scan_envelope(&t.hal_ref().tx[..t.hal_ref().tx_len]) {
+            EnvelopeParse::Complete { addr, payload_len, payload_offset, .. } => {
+                assert_eq!(addr, 0x42);
+                assert_eq!(
+                    mc::parse_assign_addr_reply(&t.hal().tx[payload_offset..payload_offset + payload_len]),
+                    Some((UID, 0x42, 0))
+                );
+            }
+            other => panic!("expected assign reply, got {other:?}"),
+        }
+
+        // Non-matching UID assignment is ignored entirely.
+        t.hal().clear_logs();
+        let n = mc::build_assign_addr(0x1234, 0x43, false, &mut payload).unwrap();
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &payload[..n],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::None);
+        assert_eq!(t.own_addr(), 0x42);
+        assert_eq!(t.hal().tx_len, 0);
+    }
+
+    #[test]
+    fn channel0_set_baud_broadcast_no_ack_and_revert_watchdog() {
+        let mut payload = [0u8; 8];
+        let n = mc::build_set_baud(1_000_000, &mut payload).unwrap();
+        let mut t = transport(MockMultibusHal::new(), ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &payload[..n],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        assert_eq!(t.hal().tx_len, 0, "broadcast SET_BAUD must never ACK");
+        assert_eq!(t.hal().bauds_len, 0, "switch waits for the commit delay");
+
+        tick_n(&mut t, 5);
+        assert_eq!(&t.hal_ref().bauds[..t.hal_ref().bauds_len], &[1_000_000]);
+        assert_eq!(t.baud(), 1_000_000);
+
+        // No valid envelope at the new baud within 2 s -> revert to 115200.
+        tick_n(&mut t, 2000);
+        assert_eq!(&t.hal_ref().bauds[..t.hal_ref().bauds_len], &[1_000_000, 115_200]);
+        assert_eq!(t.baud(), 115_200);
+        assert_eq!(t.own_addr(), ME, "address is retained across a revert");
+    }
+
+    #[test]
+    fn channel0_set_baud_unicast_ack_and_verify_cancels_revert() {
+        let mut payload = [0u8; 8];
+        let n = mc::build_set_baud(1_000_000, &mut payload).unwrap();
+        let mut t = transport(MockMultibusHal::new(), ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        t.hal().queue(&wire(
+            ME,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &payload[..n],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        // ACK went out at the old baud, before any set_baud call.
+        assert!(t.hal().tx_len > 0);
+        assert_eq!(t.hal().bauds_len, 0);
+        match scan_envelope(&t.hal_ref().tx[..t.hal_ref().tx_len]) {
+            EnvelopeParse::Complete { payload_len, payload_offset, .. } => {
+                assert_eq!(
+                    mc::parse_set_baud(&t.hal().tx[payload_offset..payload_offset + payload_len]),
+                    Some(1_000_000)
+                );
+            }
+            other => panic!("expected unicast SET_BAUD ACK, got {other:?}"),
+        }
+
+        tick_n(&mut t, 5);
+        assert_eq!(&t.hal_ref().bauds[..t.hal_ref().bauds_len], &[1_000_000]);
+
+        // A valid envelope at the new baud cancels the revert watchdog.
+        t.hal().queue(&wire(
+            ME,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &[mc::PING],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        tick_n(&mut t, 2000);
+        assert_eq!(t.hal().bauds_len, 1, "verified baud must not revert");
+        assert_eq!(t.baud(), 1_000_000);
+    }
+
+    #[test]
+    fn channel0_emergency_silence_releases_up() {
+        let mut t = transport(MockMultibusHal::new(), ME);
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        t.hal().queue(&wire(
+            bareboot_protocol::multibus::ADDR_BROADCAST,
+            bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_CONTROL, false),
+            &[mc::EMERGENCY_SILENCE, bareboot_protocol::multibus::ADDR_BROADCAST],
+        ));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::BusActivity);
+        assert_eq!(t.hal().mode_seq(), &[BusDriveMode::RxIdle]);
+        assert_eq!(t.hal().tx_len, 0, "silence itself never transmits");
+
+        // Segment still works afterwards on DOWN.
+        let inner = kata(commands::CONNECT, &[]);
+        t.hal().queue(&wire(ME, bareboot_protocol::multibus::ctrl(bareboot_protocol::multibus::CHANNEL_BAREBOOT, false), &inner));
+        assert_eq!(t.poll_rx(&mut out), PollEvent::Frame(inner.len()));
+    }
+
+    #[test]
+    fn prepare_for_jump_returns_up_to_idle() {
+        let mut t = transport(MockMultibusHal::new(), ME);
+        t.prepare_for_jump();
+        assert_eq!(t.hal().mode_seq(), &[BusDriveMode::RxIdle]);
     }
 }
