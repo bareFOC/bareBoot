@@ -737,7 +737,10 @@ impl<H: I2cTargetHal> bareboot_core::BusTransport for I2cTargetTransport<H> {
         // now, wait briefly for STOP (BUSY=0) so we do not push the reply
         // mid-frame where the host would discard a torn frame.
         let mut spins = 0u32;
-        while (self.hal.read_isr() & i2c_isr::BUSY) != 0 && spins < 10_000 {
+        while (self.hal.read_isr() & i2c_isr::BUSY) != 0 && spins < 500_000 {
+            if self.iwdg_active {
+                self.hal.feed_watchdog();
+            }
             spins += 1;
         }
         // Clear any stale STOPF from host read-polling while the runner was
