@@ -937,6 +937,17 @@ fn pump_rx_nonempty() -> bool {
 
 #[cfg(host_i2c)]
 #[inline(always)]
+fn pump_rx_clear() {
+    // SAFETY: called with interrupts masked (PRIMASK) so the ISR cannot
+    // race head/tail.
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PUMP_RX_HEAD), 0usize);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PUMP_RX_TAIL), 0usize);
+    }
+}
+
+#[cfg(host_i2c)]
+#[inline(always)]
 fn pump_tx_push(b: u8) -> bool {
     // SAFETY: main-context producer (HAL `write_txdr`); drop-on-full is
     // unreachable for well-formed framing traffic (send_tx flushes staging
@@ -1179,8 +1190,22 @@ impl bareboot_framing::I2cTargetHal for H5I2cHal {
         // TX underrun is expected polling, not a bus error — clear OVRCF and
         // mask OVR so framing's ERROR_MASK does not wipe tx_buf or reset the
         // writer session.
+        // If OVR latches during a WRITE (DIR == 0), the target missed RX
+        // bytes while stalled in flash and NAKed the transfer: discard any
+        // orphaned partial bytes in the RX ring/RXDR so the controller's
+        // retry starts cleanly instead of appending onto a torn frame.
         const I2C_ISR_OVR: u32 = 1 << 10;
+        const I2C_ISR_DIR: u32 = 1 << 16;
         if hw & I2C_ISR_OVR != 0 {
+            if (hw & I2C_ISR_DIR) == 0 {
+                cortex_m::interrupt::free(|_| unsafe {
+                    pump_rx_clear();
+                    while (read_volatile(I2C_ISR) & I2C_ISR_RXNE) != 0 {
+                        let _ = read_volatile(I2C_RXDR);
+                    }
+                    hw &= !I2C_ISR_RXNE;
+                });
+            }
             unsafe { write_volatile(I2C_ICR, I2C_ISR_OVR) };
             hw &= !I2C_ISR_OVR;
         }
