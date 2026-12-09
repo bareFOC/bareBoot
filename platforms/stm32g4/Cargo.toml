@@ -1,0 +1,46 @@
+[package]
+name = "bareboot-stm32g4"
+version = "0.1.0"
+edition = "2024"
+description = "BareBoot platform for STM32G4 (FDCAN1 CAN/CAN-FD via .cfg)"
+
+[workspace]
+
+[lib]
+name = "bareboot_stm32g4"
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "bareboot-stm32g4"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+bareboot-core = { path = "../../crates/bareboot-core", default-features = false }
+bareboot-arch-cortexm = { path = "../../crates/bareboot-arch-cortexm" }
+bareboot-protocol = { path = "../../crates/bareboot-protocol" }
+bareboot-framing = { path = "../../crates/bareboot-framing" }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = { version = "0.7.5", features = ["device"] }
+
+[features]
+# Host CAN transport (FDCAN1 raw-register driver + CanBusTransport).
+# Enabled by default; build.rs requires it when the .cfg selects
+# `protocol: can` / `protocol: fdcan`.
+default = ["diag", "led-patterns", "host-can"]
+diag = ["bareboot-core/bareboot-diag"]
+led-patterns = ["bareboot-core/led-patterns"]
+host-can = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[build-dependencies]
+bareboot-partition = { path = "../../crates/bareboot-partition" }

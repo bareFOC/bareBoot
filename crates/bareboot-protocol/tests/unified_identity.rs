@@ -57,3 +57,16 @@ fn test_request_app_mailbox() {
     assert_eq!(mb.bus_type, SoftResetMailbox::BUS_TYPE_I2C);
     assert!(mb.is_valid());
 }
+
+#[test]
+fn test_request_canboot_mailbox_bus_type_can() {
+    // Katapult/BareBoot CAN handoff: REQUEST_CANBOOT magic (alias of
+    // REQUEST_BOOTLOADER), CAN bus type, dynamic node id.
+    assert_eq!(REQUEST_CANBOOT, REQUEST_BOOTLOADER);
+    let mb = SoftResetMailbox::new(REQUEST_CANBOOT, 0x20, SoftResetMailbox::BUS_TYPE_CAN);
+    assert_eq!(mb.bus_type, 2);
+    assert!(mb.is_valid());
+    let decoded = SoftResetMailbox::from_bytes(&mb.to_bytes());
+    assert_eq!(decoded, mb);
+    assert_eq!(decoded.magic, REQUEST_CANBOOT);
+}

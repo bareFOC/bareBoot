@@ -379,6 +379,11 @@ impl<H: CanHw, const N: usize> CanBusTransport<H, N> {
     pub fn set_fd(&mut self, enabled: bool) {
         self.tx_chunk = if enabled { 64 } else { 8 };
     }
+    /// Borrow the underlying hardware implementation (e.g. to release pins or
+    /// assert a transceiver enable during platform teardown).
+    pub fn hw(&mut self) -> &mut H {
+        &mut self.hw
+    }
 }
 
 impl<H: CanHw, const N: usize> bareboot_core::BusTransport for CanBusTransport<H, N> {
@@ -1675,6 +1680,23 @@ mod tests {
         let sent = (0x20u32 << 1) + 0x100 + 1;
         assert_eq!(t.hw.tx_count, (rlen + 7) / 8);
         assert_eq!(sent, (0x20 << 1) + 0x101);
+    }
+
+    #[test]
+    fn can_admin_ids_match_katapult_flashtool() {
+        // Katapult flashtool.py: decoded_id = node_id * 2 + 0x100; the node
+        // replies on +1. Verify the shared `can_admin` constants agree for
+        // every 7-bit node id.
+        for node in [0u8, 1, 0x20, 0x7F] {
+            let base = can_admin::DATA_ID_BASE + ((node as u32) << 1);
+            assert_eq!(base, (node as u32) * 2 + 0x100);
+            assert_eq!(base + can_admin::TX_OFFSET, (node as u32) * 2 + 0x101);
+        }
+        // Admin command opcodes (Katapult canserial.c).
+        assert_eq!(can_admin::QUERY_UNASSIGNED, 0x00);
+        assert_eq!(can_admin::SET_CANBOOT_NODEID, 0x11);
+        assert_eq!(can_admin::CLEAR_CANBOOT_NODEID, 0x12);
+        assert_eq!(can_admin::RESP_NEED_NODEID, 0x20);
     }
 
     struct MockStream {

@@ -63,6 +63,7 @@ bareBoot/
 │   └── bareboot-engine      # Headless execution worker, makeflash runner, dual TOML parser
 ├── platforms/               # Concrete MCU bootloader platforms (all BootPlatform + BootRunner)
 │   ├── stm32h503            # STM32H503 I2C/I3C/UART/USB (.cfg-driven)
+│   ├── stm32g4              # STM32G431 FDCAN CAN/CAN-FD (.cfg-driven)
 │   ├── py32f072             # PY32F072 UART / UART Multibus
 │   ├── rp2350               # RP2350 USB CDC (+ bootrom IMAGE_DEFINITION in binary)
 │   ├── rp2040               # RP2040 USB CDC / UART Multibus (boot2 at flash origin)
@@ -124,6 +125,7 @@ boot-window/CRC/journal/jump lifecycle to `bareboot_core::BootRunner`:
 | Platform | Triple | Transport (default) | Arch | Boot slot | Commit journal | Measured image |
 |---|---|---|---|---|---|---|
 | `stm32h503` | `thumbv8m.main-none-eabihf` | I2C/I3C/UART(+USB cfg) | Cortex-M | 16 KiB | `0x08004000` sector | in `ci_check.sh` |
+| `stm32g4` | `thumbv7em-none-eabihf` | FDCAN CAN / CAN-FD (`.cfg`) | Cortex-M | 16 KiB | `0x08004000` sector | in `ci_check.sh` |
 | `py32f072` | `thumbv6m-none-eabi` | UART | Cortex-M | 16 KiB | `0x08004000` sector | in `ci_check.sh` |
 | `rp2350` | `thumbv8m.main-none-eabihf` | USB CDC (embassy-usb bridge) | Cortex-M | 28 KiB (`0x10007000` journal) | core monotonic journal | 21,792 B |
 | `rp2040` | `thumbv6m-none-eabi` | USB CDC (feature: UART Multibus) | Cortex-M | 28 KiB + 256 B boot2 | core monotonic journal | 25,680 B (MB: 18,480 B) |

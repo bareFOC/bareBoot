@@ -20,6 +20,9 @@ note "cross-compile stm32h503 (thumbv8m.main-none-eabihf)"
 note "cross-compile py32f072 (thumbv6m-none-eabi)"
 ( cd platforms/py32f072 && cargo build --release ) || fail=1
 
+note "cross-compile stm32g4 (thumbv7em-none-eabihf, FDCAN)"
+( cd platforms/stm32g4 && BAREBOOT_CONFIG=../../configs/bareboot-stm32g4.cfg cargo build --release ) || fail=1
+
 # --- 3. Size-regression gate (vs recorded baselines) ---
 # Baselines: stm32h503 (i2c2) and py32f072. Fail if current exceeds baseline.
 check_size() {
@@ -34,6 +37,7 @@ check_size() {
 }
 check_size platforms/stm32h503/target/thumbv8m.main-none-eabihf/release/bareboot-stm32h503 12000 stm32h503-i2c2
 check_size platforms/py32f072/target/thumbv6m-none-eabi/release/bareboot-py32f072 8000 py32f072
+check_size platforms/stm32g4/target/thumbv7em-none-eabihf/release/bareboot-stm32g4 12000 stm32g4-can
 
 # --- 3b. USB build (must fit the 16 KiB slot) ---
 note "cross-compile stm32h503 USB (host-usb, diag off)"
