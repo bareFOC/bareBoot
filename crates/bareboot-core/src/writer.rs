@@ -286,10 +286,15 @@ impl<F: FlashTarget, const PAGE: usize> PagedWriter<F, PAGE> {
     fn flush_page(&mut self) -> Result<(), CoreError> {
         self.feed_watchdog();
         self.flash.write_page_bytes(self.page_base, &self.page)?;
-        let mut check = [0u8; 4];
-        self.flash.read_bytes(self.page_base, &mut check)?;
-        if check != self.page[..4] {
-            return Err(CoreError::Flash);
+        let mut check = [0u8; 64];
+        let mut off = 0usize;
+        while off < PAGE {
+            let chunk = (PAGE - off).min(check.len());
+            self.flash.read_bytes(self.page_base + off as u32, &mut check[..chunk])?;
+            if check[..chunk] != self.page[off..off + chunk] {
+                return Err(CoreError::Flash);
+            }
+            off += chunk;
         }
         self.running_crc32 = crate::crc32_update(self.running_crc32, &self.page);
         self.written_len += PAGE as u32;

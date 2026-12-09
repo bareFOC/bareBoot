@@ -765,13 +765,22 @@ impl<H: I2cTargetHal> bareboot_core::BusTransport for I2cTargetTransport<H> {
         // IRQ-pump drain gate: polled HALs report `tx_drained() == true`, so
         // their behavior is unchanged; IRQ-pump HALs also hold the wait until
         // their ISR staging ring empties into TXDR (returning earlier could
-        // truncate the reply at `prepare_for_jump`).
+        // truncate the reply at `prepare_for_jump`). Once all real reply bytes
+        // (`tx_pos >= tx_len`) are staged and STOPF has fired, the master has
+        // finished reading the reply: flush any leftover 0xFF padding and exit
+        // immediately instead of burning the full spin budget.
         let mut spins: u32 = 0;
         while spins < 2_000_000 && (self.tx_pos < self.tx_len || !self.hal.tx_drained()) {
             if self.iwdg_active {
                 self.hal.feed_watchdog();
             }
-            if self.hal.read_isr() & i2c_isr::TXIS != 0 && self.tx_pos < self.tx_len {
+            let isr = self.hal.read_isr();
+            if self.tx_pos >= self.tx_len && (isr & i2c_isr::STOPF) != 0 {
+                self.hal.write_icr(i2c_isr::STOPF);
+                self.hal.flush_txdr();
+                break;
+            }
+            if isr & i2c_isr::TXIS != 0 && self.tx_pos < self.tx_len {
                 let b = self.tx_buf[self.tx_pos];
                 self.hal.write_txdr(b);
                 self.tx_pos += 1;
