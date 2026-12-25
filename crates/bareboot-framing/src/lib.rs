@@ -1055,6 +1055,16 @@ pub trait UartMultibusHal {
     fn write_byte_blocking(&mut self, byte: u8);
     /// Wait until the last byte has fully left the pin (TC, never TXE).
     fn wait_tx_complete(&mut self);
+    /// Assert (`true`) or release (`false`) the optional RS-485 transceiver
+    /// direction-enable pin (`DE` tied to `/RE`). Default is a no-op, so the
+    /// split two-wire UP-pin profile keeps its existing behavior.
+    fn set_tx_enable(&mut self, _enable: bool) {}
+    /// Wait for hardware Transmission Complete (TC) before releasing the bus.
+    /// Defaults to [`Self::wait_tx_complete`]; RS-485 HALs may override this
+    /// to clear a stale TC flag first.
+    fn flush_tc(&mut self) {
+        self.wait_tx_complete();
+    }
     /// Clear sticky RX line errors (PE/FE/NE/ORE class) so they cannot
     /// wedge the receiver.
     fn clear_rx_errors(&mut self);
@@ -1188,12 +1198,14 @@ impl<H: UartMultibusHal> UartMultibusTransport<H> {
         let Ok(n) = encode_envelope(addr, ctrl_byte, payload, &mut frame) else {
             return;
         };
+        self.hal.set_tx_enable(true);
         self.hal.set_tx_mode(mode);
         for &b in &frame[..n] {
             self.hal.write_byte_blocking(b);
         }
-        self.hal.wait_tx_complete();
+        self.hal.flush_tc();
         self.hal.set_tx_mode(BusDriveMode::RxIdle);
+        self.hal.set_tx_enable(false);
     }
 
     /// Channel-0 handling. Returns `true` when this node participated
@@ -1287,6 +1299,7 @@ impl<H: UartMultibusHal> UartMultibusTransport<H> {
                 // Jammed-uplink recovery: DOWN stays live precisely so this
                 // can force UP back to floating and abort the session.
                 self.hal.set_tx_mode(BusDriveMode::RxIdle);
+                self.hal.set_tx_enable(false);
                 self.parser.reset();
                 self.raw_len = 0;
                 self.raw_latched = false;
@@ -1447,12 +1460,14 @@ impl<H: UartMultibusHal> bareboot_core::BusTransport for UartMultibusTransport<H
     fn send_tx(&mut self, frame: &[u8]) -> Result<(), bareboot_core::CoreError> {
         if self.raw_latched {
             // Direct mode: bare Katapult reply, mirroring the raw request.
+            self.hal.set_tx_enable(true);
             self.hal.set_tx_mode(BusDriveMode::TxPushPull);
             for &b in frame {
                 self.hal.write_byte_blocking(b);
             }
-            self.hal.wait_tx_complete();
+            self.hal.flush_tc();
             self.hal.set_tx_mode(BusDriveMode::RxIdle);
+            self.hal.set_tx_enable(false);
             Ok(())
         } else {
             use bareboot_protocol::multibus::{ctrl, CHANNEL_BAREBOOT};
@@ -1508,12 +1523,14 @@ impl<H: UartMultibusHal> bareboot_core::BusTransport for UartMultibusTransport<H
     }
 
     fn wait_tx_drain(&mut self) {
-        self.hal.wait_tx_complete();
+        self.hal.flush_tc();
         self.hal.set_tx_mode(BusDriveMode::RxIdle);
+        self.hal.set_tx_enable(false);
     }
 
     fn prepare_for_jump(&mut self) {
         self.hal.set_tx_mode(BusDriveMode::RxIdle);
+        self.hal.set_tx_enable(false);
         self.hal.clear_rx_errors();
     }
 }
@@ -2160,6 +2177,8 @@ mod multibus_tests {
         tx_len: usize,
         modes: [BusDriveMode; 64],
         modes_len: usize,
+        enables: [bool; 64],
+        enables_len: usize,
         bauds: [u32; 16],
         bauds_len: usize,
         persists: [u8; 8],
@@ -2176,6 +2195,8 @@ mod multibus_tests {
                 tx_len: 0,
                 modes: [BusDriveMode::RxIdle; 64],
                 modes_len: 0,
+                enables: [false; 64],
+                enables_len: 0,
                 bauds: [0; 16],
                 bauds_len: 0,
                 persists: [0; 8],
@@ -2189,9 +2210,13 @@ mod multibus_tests {
         fn mode_seq(&self) -> &[BusDriveMode] {
             &self.modes[..self.modes_len]
         }
+        fn enable_seq(&self) -> &[bool] {
+            &self.enables[..self.enables_len]
+        }
         fn clear_logs(&mut self) {
             self.tx_len = 0;
             self.modes_len = 0;
+            self.enables_len = 0;
         }
     }
 
@@ -2218,6 +2243,10 @@ mod multibus_tests {
             self.tx_len += 1;
         }
         fn wait_tx_complete(&mut self) {}
+        fn set_tx_enable(&mut self, enable: bool) {
+            self.enables[self.enables_len] = enable;
+            self.enables_len += 1;
+        }
         fn clear_rx_errors(&mut self) {}
         fn persist_session_addr(&mut self, addr: u8) {
             self.persists[self.persists_len] = addr;
@@ -2264,6 +2293,8 @@ mod multibus_tests {
             t.hal().mode_seq(),
             &[BusDriveMode::TxPushPull, BusDriveMode::RxIdle]
         );
+        // RS-485 DE is asserted for the whole burst and released after TC.
+        assert_eq!(t.hal().enable_seq(), &[true, false]);
         match scan_envelope(&t.hal_ref().tx[..t.hal_ref().tx_len]) {
             EnvelopeParse::Complete { addr, ctrl, payload_len, payload_offset, .. } => {
                 assert_eq!(addr, ME);

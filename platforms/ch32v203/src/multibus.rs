@@ -27,6 +27,77 @@ const GPIOA_BASE: u32 = 0x4001_0800;
 const RCC_BASE: u32 = 0x4002_1000;
 const PCLK2_HZ: u32 = 144_000_000;
 
+// Resolved optional RS-485 DE pin: `Some((port, pin, active_low))`.
+include!(concat!(env!("OUT_DIR"), "/de_pin_generated.rs"));
+
+fn gpio_base(port: char) -> u32 {
+    match port {
+        'A' => 0x4001_0800,
+        'B' => 0x4001_0C00,
+        'C' => 0x4001_1000,
+        'D' => 0x4001_1400,
+        'E' => 0x4001_1800,
+        _ => 0x4001_0800,
+    }
+}
+
+fn gpio_clock_bit(port: char) -> u32 {
+    match port {
+        'A' => 2,
+        'B' => 3,
+        'C' => 4,
+        'D' => 5,
+        'E' => 6,
+        _ => 2,
+    }
+}
+
+/// Configure the RS-485 `DE` GPIO as push-pull output and leave it in the
+/// idle (receive) state. No-op when `BAREBOOT_DE_PIN` is unset.
+fn de_init() {
+    let Some((port, pin, _active_low)) = DE_PIN_CONFIG else {
+        return;
+    };
+    let base = gpio_base(port);
+    // SAFETY: RCC APB2ENR clock-gates the DE port; only that port's one
+    // CRL/CRH nibble is rewritten. The pin is then driven to its idle level.
+    unsafe {
+        let apb2pcenr = (RCC_BASE + 0x18) as *mut u32;
+        core::ptr::write_volatile(
+            apb2pcenr,
+            core::ptr::read_volatile(apb2pcenr) | (1 << gpio_clock_bit(port)),
+        );
+        let cr = (base + if pin < 8 { 0 } else { 4 }) as *mut u32;
+        let shift = (pin as u32 % 8) * 4;
+        // 0x3 = output push-pull, 50 MHz (CH32/STM32F1-style nibble).
+        core::ptr::write_volatile(
+            cr,
+            (core::ptr::read_volatile(cr) & !(0xFu32 << shift)) | (0x3u32 << shift),
+        );
+    }
+    de_write(false);
+}
+
+/// Drive `DE` to the transmit-enable level (`enable = true`) or back to the
+/// idle receive level. Honors the `!` active-low modifier.
+fn de_write(enable: bool) {
+    let Some((port, pin, active_low)) = DE_PIN_CONFIG else {
+        return;
+    };
+    let level = enable ^ active_low;
+    let odr = (gpio_base(port) + 0x0C) as *mut u32;
+    // SAFETY: the DE port clock and output nibble were configured in
+    // `de_init`; only this single ODR bit is updated.
+    unsafe {
+        let cur = core::ptr::read_volatile(odr);
+        if level {
+            core::ptr::write_volatile(odr, cur | (1 << pin));
+        } else {
+            core::ptr::write_volatile(odr, cur & !(1 << pin));
+        }
+    }
+}
+
 fn set_up_mode(mode: BusDriveMode) {
     // PA9 nibble in GPIOA_CRH (offset 0x04), bits [7:4]:
     //   0x4 = floating input (RxIdle), 0x9 = AF open-drain,
@@ -73,6 +144,7 @@ impl Ch32MultibusHal {
             core::ptr::write_volatile(CR1, (1 << 13) | (1 << 3) | (1 << 2)); // UE | TE | RE
         }
         set_up_mode(BusDriveMode::RxIdle);
+        de_init();
         Self { baud: bareboot_protocol::multibus::BOOT_BAUD }
     }
 
@@ -136,6 +208,17 @@ impl UartMultibusHal for Ch32MultibusHal {
         while unsafe { (core::ptr::read_volatile(SR) & (1 << 6)) == 0 } && spins < 500_000 {
             spins += 1;
         }
+    }
+
+    fn set_tx_enable(&mut self, enable: bool) {
+        de_write(enable);
+    }
+
+    fn flush_tc(&mut self) {
+        // USART_STATR.TC (bit 6) asserts only after the final stop bit has
+        // left the shift register, so releasing DE here cannot truncate the
+        // CRC16 tail.
+        self.wait_tx_complete();
     }
 
     fn clear_rx_errors(&mut self) {

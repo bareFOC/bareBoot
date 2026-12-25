@@ -34,6 +34,8 @@ default = ["diag", "led-patterns", "host-can"]
 diag = ["bareboot-core/bareboot-diag"]
 led-patterns = ["bareboot-core/led-patterns"]
 host-can = []
+# UART Multibus / RS-485 host transport (USART1 + optional DE pin).
+uart-multibus = []
 
 [profile.release]
 opt-level = "s"

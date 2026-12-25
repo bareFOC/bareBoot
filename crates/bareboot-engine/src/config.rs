@@ -132,6 +132,10 @@ pub struct TargetCommunicationPortConfig {
     pub tx_scl_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rx_sda_pin: Option<String>,
+    /// Optional RS-485 direction-enable pin (`DE` tied to `/RE`, `!` for
+    /// active-low) for `protocol: uart-multibus` ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sck_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +157,9 @@ impl TargetCommunicationPortConfig {
         if let Some(p) = self.rx_sda_pin.as_deref() {
             out.push(("rx_sda_pin", p));
         }
+        if let Some(p) = self.de_pin.as_deref() {
+            out.push(("de_pin", p));
+        }
         if let Some(p) = self.sck_pin.as_deref() {
             out.push(("sck_pin", p));
         }
@@ -171,7 +178,7 @@ impl TargetCommunicationPortConfig {
     pub fn validate(&self, port_name: &str) -> Result<(), String> {
         let proto = self.protocol.to_ascii_lowercase();
         match proto.as_str() {
-            "i3c" | "i2c" | "spi" | "can" | "fdcan" | "uart" | "usb" | "rtt" | "multi" => {}
+            "i3c" | "i2c" | "spi" | "can" | "fdcan" | "uart" | "uart-multibus" | "usb" | "rtt" | "multi" => {}
             other => {
                 return Err(format!(
                     "[communication.{port_name}]: unsupported protocol '{other}'"
@@ -191,6 +198,22 @@ impl TargetCommunicationPortConfig {
             return Err(format!(
                 "[communication.{port_name}]: bootloader = true is only valid when role is 'target' or 'both'"
             ));
+        }
+        if proto == "uart-multibus" {
+            let has_split = self.tx_scl_pin.is_some() && self.rx_sda_pin.is_some();
+            if self.de_pin.is_some() {
+                // RS-485 half-duplex: a TX/RX pair is sufficient with DE; the
+                // DOWN/UP split pair maps onto the same fields.
+                if !has_split {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-multibus' with 'de_pin' requires 'tx_pin' + 'rx_pin' (or 'down_pin' + 'up_pin')"
+                    ));
+                }
+            } else if !has_split {
+                return Err(format!(
+                    "[communication.{port_name}]: protocol 'uart-multibus' requires 'down_pin' + 'up_pin' (or 'tx_pin' + 'rx_pin')"
+                ));
+            }
         }
         if matches!(proto.as_str(), "uart" | "can" | "fdcan") && self.bitrate.is_none() {
             return Err(format!(
@@ -342,6 +365,7 @@ fn map_comm_ports(
                         .as_ref()
                         .or(p.sda_pin.as_ref())
                         .map(|pin| pin.to_klipper_string()),
+                    de_pin: p.de_pin.as_ref().map(|pin| pin.to_klipper_string()),
                     sck_pin: p.sck_pin.as_ref().map(|pin| pin.to_klipper_string()),
                     miso_pin: p.miso_pin.as_ref().map(|pin| pin.to_klipper_string()),
                     mosi_pin: p.mosi_pin.as_ref().map(|pin| pin.to_klipper_string()),

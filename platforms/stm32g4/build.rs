@@ -35,6 +35,7 @@ struct BoardCfg {
     host_peripheral: String,
     tx_pin: (char, u8),
     rx_pin: (char, u8),
+    de_pin: Option<(char, u8, bool)>, // (port, pin, active_low)
     can_enable: Option<(char, u8, bool)>, // (port, pin, active_low)
     bitrate: u32,
     data_bitrate: u32,
@@ -64,6 +65,7 @@ impl Default for BoardCfg {
             host_peripheral: "FDCAN1".to_string(),
             tx_pin: ('B', 9),
             rx_pin: ('B', 8),
+            de_pin: None,
             can_enable: None,
             bitrate: 1_000_000,
             data_bitrate: 0,
@@ -202,6 +204,7 @@ fn parse_cfg(text: &str) -> BoardCfg {
                 "tx_pin" | "tx_scl_pin" | "can_tx_pin" => if let Some(p) = strip_str(v_raw).and_then(|p| parse_pin(&p)) { cfg.tx_pin = p; },
                 "rx_pin" | "rx_sda_pin" | "can_rx_pin" => if let Some(p) = strip_str(v_raw).and_then(|p| parse_pin(&p)) { cfg.rx_pin = p; },
                 "can_enable_pin" | "enable_pin" => cfg.can_enable = strip_str(v_raw).and_then(|p| parse_polarity_pin(&p)),
+                "de_pin" | "tx_enable_pin" => cfg.de_pin = strip_str(v_raw).and_then(|p| parse_polarity_pin(&p)),
                 "bitrate" => if let Some(v) = parse_num_u32(v_raw) { cfg.bitrate = v; },
                 "data_bitrate" | "fd_bitrate" => if let Some(v) = parse_num_u32(v_raw) { cfg.data_bitrate = v; },
                 "fd" | "fdcan" => if let Some(v) = parse_bool(v_raw) { cfg.fd = v; },
@@ -260,7 +263,7 @@ fn main() {
     let mut cfg = parse_cfg(&text);
     cfg.port_count = count_bootloader_ports(&text).max(1);
 
-    // ---- Host transport selection (CAN only on this platform) ----
+    // ---- Host transport selection ----
     let protocol = cfg.host_protocol.as_str();
     match protocol {
         "can" | "fdcan" => {
@@ -269,11 +272,24 @@ fn main() {
             }
             println!("cargo:rustc-cfg=host_can");
         }
+        "uart-multibus" => {
+            if env::var_os("CARGO_FEATURE_UART_MULTIBUS").is_none() {
+                panic!("host protocol 'uart-multibus' requires --features uart-multibus");
+            }
+            if cfg.host_peripheral != "USART1" {
+                panic!(
+                    "unsupported uart-multibus peripheral '{}' on stm32g4 (expected USART1)",
+                    cfg.host_peripheral
+                );
+            }
+            println!("cargo:rustc-cfg=host_uart_multibus");
+        }
         other => panic!(
-            "unsupported host protocol '{other}' on stm32g4 (expected 'can' or 'fdcan')"
+            "unsupported host protocol '{other}' on stm32g4 (expected 'can', 'fdcan', or 'uart-multibus')"
         ),
     }
     println!("cargo:rustc-check-cfg=cfg(host_can)");
+    println!("cargo:rustc-check-cfg=cfg(host_uart_multibus)");
 
     // ---- Partition derivation (validated like stm32h503) ----
     let reserve_size = cfg.reserve_size.unwrap_or(0);
@@ -322,6 +338,14 @@ fn main() {
         Some((p, n, low)) => format!("Some(('{p}', {n}, {low}))"),
         None => "None".to_string(),
     };
+    let de_const = match cfg.de_pin {
+        Some((p, n, low)) => format!("Some(('{p}', {n}, {low}))"),
+        None => "None".to_string(),
+    };
+    let uart_af: u8 = match cfg.host_peripheral.as_str() {
+        "LPUART1" => 12,
+        _ => 7, // USART1/2/3 on STM32G4
+    };
     let board_cfg_rs = format!(
         "{}{}{}",
         bareboot_partition::emit_consts(&part_cfg, &derived),
@@ -340,12 +364,22 @@ fn main() {
              pub const CAN_ENABLE_CONFIG: Option<(char, u8, bool)> = {en_const};\n\
              pub const CAN_ENABLE_PORT: char = '{en_port}';\n\
              pub const CAN_ENABLE_PIN: u8 = {en_pin};\n\
-             pub const CAN_ENABLE_ACTIVE_LOW: bool = {en_active_low};\n",
+             pub const CAN_ENABLE_ACTIVE_LOW: bool = {en_active_low};\n\
+             pub const HOST_UART_TX_PORT: char = '{}';\n\
+             pub const HOST_UART_TX_PIN: u8 = {};\n\
+             pub const HOST_UART_RX_PORT: char = '{}';\n\
+             pub const HOST_UART_RX_PIN: u8 = {};\n\
+             pub const HOST_UART_AF: u8 = {uart_af};\n\
+             pub const HOST_DE_CONFIG: Option<(char, u8, bool)> = {de_const};\n",
             cfg.boot_window_ms,
             cfg.static_addr,
             cfg.bitrate,
             cfg.data_bitrate,
             cfg.fd,
+            cfg.tx_pin.0,
+            cfg.tx_pin.1,
+            cfg.rx_pin.0,
+            cfg.rx_pin.1,
             cfg.tx_pin.0,
             cfg.tx_pin.1,
             cfg.rx_pin.0,

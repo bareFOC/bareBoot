@@ -23,6 +23,10 @@ use bareboot_core::{
     WatchdogFeed,
 };
 use bareboot_framing::{CanBusTransport, CanHw};
+#[cfg(host_uart_multibus)]
+use bareboot_core::runner::write_app_handoff_mailbox_uart_multibus;
+#[cfg(host_uart_multibus)]
+use bareboot_framing::{MultibusNodeState, UartMultibusHal, UartMultibusTransport};
 use bareboot_protocol::{SoftResetMailbox, REQUEST_BOOTLOADER};
 use core::ptr::{read_volatile, write_volatile};
 
@@ -72,7 +76,9 @@ const SYSCLK_HZ: u32 = 16_000_000;
 const BOOTLOADER_IDLE_TIMEOUT_MS: u32 = 30_000;
 const BLOCK_SIZE: usize = 64;
 
-#[cfg(host_can)]
+#[cfg(host_uart_multibus)]
+const SOFTWARE_VERSION: &[u8] = b"bareboot-uart-multibus-0.1";
+#[cfg(all(host_can, not(host_uart_multibus)))]
 const SOFTWARE_VERSION: &[u8] = b"bareboot-can-0.1";
 
 // ---------------------------------------------------------------------------
@@ -85,9 +91,11 @@ const RCC_BASE: u32 = 0x4002_1000;
 const RCC_APB1RSTR1: *mut u32 = (RCC_BASE + 0x38) as *mut u32;
 const RCC_AHB2ENR: *mut u32 = (RCC_BASE + 0x4C) as *mut u32;
 const RCC_APB1ENR1: *mut u32 = (RCC_BASE + 0x58) as *mut u32;
+const RCC_APB2ENR: *mut u32 = (RCC_BASE + 0x60) as *mut u32;
 const RCC_CCIPR: *mut u32 = (RCC_BASE + 0x88) as *mut u32;
 const RCC_CSR: *mut u32 = (RCC_BASE + 0x94) as *mut u32;
 const RCC_APB1ENR1_FDCANEN: u32 = 1 << 25;
+const RCC_APB2ENR_USART1EN: u32 = 1 << 14;
 const RCC_APB1RSTR1_FDCANRST: u32 = 1 << 25;
 /// `RCC_CCIPR.FDCANSEL`: 0 = HSE, 1 = PLL1_Q, 2 = PCLK1.
 const RCC_CCIPR_FDCANSEL_MASK: u32 = 0x3 << 24;
@@ -827,6 +835,10 @@ fn init_clocks_and_pins() {
         if let Some((port, _, _)) = CAN_ENABLE_CONFIG {
             want_port(port);
         }
+        #[cfg(host_uart_multibus)]
+        if let Some((port, _, _)) = HOST_DE_CONFIG {
+            want_port(port);
+        }
         for sp in INITIAL_SAFE_PINS {
             want_port(sp.port);
         }
@@ -838,6 +850,8 @@ fn init_clocks_and_pins() {
 
         write_volatile(RCC_AHB2ENR, read_volatile(RCC_AHB2ENR) | gpio_clocks);
         write_volatile(RCC_APB1ENR1, read_volatile(RCC_APB1ENR1) | RCC_APB1ENR1_FDCANEN);
+        #[cfg(host_uart_multibus)]
+        write_volatile(RCC_APB2ENR, read_volatile(RCC_APB2ENR) | RCC_APB2ENR_USART1EN);
         // FDCAN kernel clock = PCLK1 (reset default is HSE, which is off here).
         write_volatile(
             RCC_CCIPR,
@@ -890,6 +904,245 @@ fn init_clocks_and_pins() {
 }
 
 // ---------------------------------------------------------------------------
+// UART Multibus / RS-485 transport (cfg host_uart_multibus)
+// ---------------------------------------------------------------------------
+
+#[cfg(host_uart_multibus)]
+const USART1_BASE: u32 = 0x4001_3800;
+#[cfg(host_uart_multibus)]
+const USART_CR1: *mut u32 = USART1_BASE as *mut u32;
+#[cfg(host_uart_multibus)]
+const USART_CR2: *mut u32 = (USART1_BASE + 0x04) as *mut u32;
+#[cfg(host_uart_multibus)]
+const USART_CR3: *mut u32 = (USART1_BASE + 0x08) as *mut u32;
+#[cfg(host_uart_multibus)]
+const USART_BRR: *mut u32 = (USART1_BASE + 0x0C) as *mut u32;
+#[cfg(host_uart_multibus)]
+const USART_ISR: *const u32 = (USART1_BASE + 0x1C) as *const u32;
+#[cfg(host_uart_multibus)]
+const USART_ICR: *mut u32 = (USART1_BASE + 0x20) as *mut u32;
+#[cfg(host_uart_multibus)]
+const USART_RDR: *const u32 = (USART1_BASE + 0x24) as *const u32;
+#[cfg(host_uart_multibus)]
+const USART_TDR: *mut u32 = (USART1_BASE + 0x28) as *mut u32;
+
+#[cfg(host_uart_multibus)]
+fn de_write(enable: bool) {
+    if let Some((port, pin, active_low)) = HOST_DE_CONFIG {
+        let Some(base) = gpio_base(port) else { return };
+        let bsrr = (base + 0x18) as *mut u32;
+        let drive_high = enable ^ active_low;
+        let val = if drive_high {
+            1u32 << pin
+        } else {
+            1u32 << (pin + 16)
+        };
+        // SAFETY: BSRR of a clock-enabled GPIO port; atomic single-pin drive.
+        unsafe { write_volatile(bsrr, val) }
+    }
+}
+
+#[cfg(host_uart_multibus)]
+fn uart_multibus_init_pins() {
+    configure_af_pin(HOST_UART_TX_PORT, HOST_UART_TX_PIN, HOST_UART_AF);
+    configure_af_pin(HOST_UART_RX_PORT, HOST_UART_RX_PIN, HOST_UART_AF);
+    if let Some((port, pin, active_low)) = HOST_DE_CONFIG {
+        // Idle is the inverse of the active (transmit-enable) level.
+        configure_output_pin(port, pin, active_low);
+    }
+}
+
+#[cfg(host_uart_multibus)]
+struct G4UartMultibusHal {
+    iwdg_active: bool,
+}
+
+#[cfg(host_uart_multibus)]
+impl G4UartMultibusHal {
+    fn new(iwdg_active: bool) -> Self {
+        uart_multibus_init_pins();
+        // SAFETY: USART1 and its pins are clock-enabled; CR1 is configured
+        // for 8N1 with UE | RE | TE and the 115200 boot tier.
+        unsafe {
+            write_volatile(USART_CR1, 0);
+            write_volatile(USART_CR2, 0);
+            write_volatile(USART_CR3, 0);
+            let brr = (SYSCLK_HZ / bareboot_protocol::multibus::BOOT_BAUD).max(16);
+            write_volatile(USART_BRR, brr);
+            write_volatile(USART_ICR, 0xFFFF_FFFF);
+            write_volatile(USART_CR1, (1 << 0) | (1 << 2) | (1 << 3)); // UE | RE | TE
+        }
+        de_write(false);
+        Self { iwdg_active }
+    }
+}
+
+#[cfg(host_uart_multibus)]
+impl UartMultibusHal for G4UartMultibusHal {
+    fn set_tx_mode(&mut self, _mode: bareboot_framing::BusDriveMode) {
+        // RS-485 half-duplex: direction is driven by DE, not the TX pin mode.
+    }
+
+    fn set_baud(&mut self, baud: u32) {
+        // SAFETY: BRR is written only while UE is cleared; CR1 is restored.
+        unsafe {
+            let cr1 = read_volatile(USART_CR1);
+            write_volatile(USART_CR1, cr1 & !1);
+            let brr = (SYSCLK_HZ / baud.max(1200)).max(16);
+            write_volatile(USART_BRR, brr);
+            write_volatile(USART_CR1, cr1 | 1);
+        }
+    }
+
+    fn try_read_byte(&mut self) -> Option<u8> {
+        // SAFETY: ISR/RDR are mapped; RDR is read only when RXNE is set.
+        unsafe {
+            let isr = read_volatile(USART_ISR);
+            let errs = isr & 0x0F; // PE | FE | NE | ORE
+            if errs != 0 {
+                write_volatile(USART_ICR, errs);
+            }
+            if isr & (1 << 5) != 0 {
+                if self.iwdg_active {
+                    iwdg_feed();
+                }
+                Some((read_volatile(USART_RDR) & 0xFF) as u8)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn write_byte_blocking(&mut self, byte: u8) {
+        // SAFETY: TDR is written only after TXE is set.
+        unsafe {
+            let mut spins = 0u32;
+            while (read_volatile(USART_ISR) & (1 << 7)) == 0 && spins < 200_000 {
+                spins += 1;
+            }
+            write_volatile(USART_TDR, byte as u32);
+        }
+        if self.iwdg_active {
+            iwdg_feed();
+        }
+    }
+
+    fn wait_tx_complete(&mut self) {
+        // Poll TC (never TXE) so the stop bit has left the shift register.
+        // SAFETY: ISR is a read-only status register.
+        let mut spins = 0u32;
+        while unsafe { (read_volatile(USART_ISR) & (1 << 6)) == 0 } && spins < 500_000 {
+            if self.iwdg_active {
+                iwdg_feed();
+            }
+            spins += 1;
+        }
+    }
+
+    fn set_tx_enable(&mut self, enable: bool) {
+        de_write(enable);
+    }
+
+    fn flush_tc(&mut self) {
+        self.wait_tx_complete();
+    }
+
+    fn clear_rx_errors(&mut self) {
+        // SAFETY: ICR sticky-error bits are write-1-to-clear.
+        unsafe {
+            let errs = read_volatile(USART_ISR) & 0x0F;
+            if errs != 0 {
+                write_volatile(USART_ICR, errs);
+            }
+        }
+    }
+}
+
+#[cfg(host_uart_multibus)]
+struct UartMultibusBootTransport {
+    inner: UartMultibusTransport<G4UartMultibusHal>,
+    comm_pulse_ms: u16,
+}
+
+#[cfg(host_uart_multibus)]
+impl UartMultibusBootTransport {
+    fn new(node_addr: u8, node_uid: u64, iwdg_active: bool) -> Self {
+        Self {
+            inner: UartMultibusTransport::new(
+                G4UartMultibusHal::new(iwdg_active),
+                node_addr,
+                node_uid,
+                MultibusNodeState::Bootloader,
+            ),
+            comm_pulse_ms: 0,
+        }
+    }
+}
+
+#[cfg(host_uart_multibus)]
+impl BusTransport for UartMultibusBootTransport {
+    fn poll_rx(&mut self, buf: &mut [u8]) -> PollEvent {
+        self.inner.poll_rx(buf)
+    }
+
+    fn send_tx(&mut self, frame: &[u8]) -> Result<(), CoreError> {
+        self.comm_pulse_ms = 50;
+        comm_led_set(true);
+        self.inner.send_tx(frame)
+    }
+
+    fn tx_idle(&self) -> bool {
+        self.inner.tx_idle()
+    }
+
+    fn on_tick_1ms(&mut self) {
+        if self.comm_pulse_ms > 0 {
+            self.comm_pulse_ms -= 1;
+            if self.comm_pulse_ms == 0 {
+                comm_led_set(false);
+            }
+        }
+        self.inner.on_tick_1ms();
+    }
+
+    fn wait_tx_drain(&mut self) {
+        self.inner.wait_tx_drain();
+    }
+
+    fn prepare_for_jump(&mut self) {
+        self.inner.wait_tx_drain();
+        all_leds_off();
+        write_app_handoff_mailbox_uart_multibus(self.inner.own_addr(), self.inner.baud());
+        // SAFETY: disable USART1 and tri-state the UART/DE pins before jump.
+        unsafe {
+            write_volatile(USART_CR1, 0);
+            for (port, pin) in [
+                (HOST_UART_TX_PORT, HOST_UART_TX_PIN),
+                (HOST_UART_RX_PORT, HOST_UART_RX_PIN),
+            ] {
+                if let Some(base) = gpio_base(port) {
+                    let moder = base as *mut u32;
+                    let shift = (pin as u32) * 2;
+                    write_volatile(moder, (read_volatile(moder) & !(0x03 << shift)) | (0x03 << shift));
+                }
+            }
+            if let Some((port, pin, _)) = HOST_DE_CONFIG {
+                if let Some(base) = gpio_base(port) {
+                    let moder = base as *mut u32;
+                    let shift = (pin as u32) * 2;
+                    write_volatile(moder, (read_volatile(moder) & !(0x03 << shift)) | (0x03 << shift));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(host_uart_multibus)]
+type PlatformTransport = UartMultibusBootTransport;
+#[cfg(not(host_uart_multibus))]
+type PlatformTransport = CanTransport;
+
+// ---------------------------------------------------------------------------
 // Platform
 // ---------------------------------------------------------------------------
 
@@ -897,7 +1150,7 @@ struct Stm32G4Platform {
     uid: [u8; 12],
     reset_reason: ResetReason,
     mailbox_req: bool,
-    transport: CanTransport,
+    transport: PlatformTransport,
     iwdg_active: bool,
     timer: SysTickTimer,
 }
@@ -905,7 +1158,7 @@ struct Stm32G4Platform {
 impl BootPlatform for Stm32G4Platform {
     type Flash = Stm32G4FlashRegion;
     type CommitFlash = Stm32G4FlashRegion;
-    type Transport = CanTransport;
+    type Transport = PlatformTransport;
     type Watchdog = IwdgWatchdog;
     type Timer = SysTickTimer;
     type Arch = CortexMArch;
@@ -1024,6 +1277,13 @@ pub fn run() -> ! {
     init_clocks_and_pins();
     iwdg_start();
 
+    #[cfg(host_uart_multibus)]
+    let transport = UartMultibusBootTransport::new(
+        node_addr,
+        bareboot_protocol::multibus::node_uid_from_uid(&uid),
+        true,
+    );
+    #[cfg(not(host_uart_multibus))]
     let transport = CanTransport::new(Fdcan1Hw::new(node_addr), node_addr);
 
     let platform = Stm32G4Platform {
