@@ -26,6 +26,7 @@ pub const ENTER_BOOTLOADER_STROBE: u8 = bareboot_protocol::I2C_CMD_ENTER_BOOTLOA
 /// Host bus talking to a Katapult target through a passthrough bridge.
 pub struct PassthroughBus {
     session: PassthroughSession<DynStream>,
+    node: u8,
 }
 
 impl fmt::Debug for PassthroughBus {
@@ -33,6 +34,7 @@ impl fmt::Debug for PassthroughBus {
         f.debug_struct("PassthroughBus")
             .field("entered", &self.session.is_entered())
             .field("timeout", &self.session.timeout())
+            .field("node", &self.node)
             .finish()
     }
 }
@@ -40,7 +42,26 @@ impl fmt::Debug for PassthroughBus {
 impl PassthroughBus {
     /// Wrap a session that is already negotiating with a bridge.
     pub fn from_session(session: PassthroughSession<DynStream>) -> Self {
-        Self { session }
+        Self {
+            session,
+            node: KATAPULT_NODE,
+        }
+    }
+
+    /// Override the downstream 7-bit I2C node address (default: [`KATAPULT_NODE`] `0x20`).
+    pub fn with_node(mut self, node: u8) -> Self {
+        self.node = node;
+        self
+    }
+
+    /// Returns the downstream 7-bit I2C node address targeted by this bus.
+    pub fn node(&self) -> u8 {
+        self.node
+    }
+
+    /// Updates the downstream 7-bit I2C node address targeted by this bus.
+    pub fn set_node(&mut self, node: u8) {
+        self.node = node;
     }
 
     /// Wrap any byte stream (used by tests and custom CLI front-ends).
@@ -104,7 +125,7 @@ impl PassthroughBus {
 
     fn write_raw(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), HostError> {
         loop {
-            match self.session.raw_write(KATAPULT_BUS, KATAPULT_NODE, bytes) {
+            match self.session.raw_write(KATAPULT_BUS, self.node, bytes) {
                 Ok(()) => return Ok(()),
                 Err(SessionError::Status(StatusCode::SessionExpired)) => {
                     self.session.enter().map_err(map_session)?;
@@ -122,7 +143,7 @@ impl PassthroughBus {
 
     fn read_raw(&mut self, len: u16, out: &mut [u8], deadline: Instant) -> Result<usize, HostError> {
         loop {
-            match self.session.raw_read(KATAPULT_BUS, KATAPULT_NODE, len, out) {
+            match self.session.raw_read(KATAPULT_BUS, self.node, len, out) {
                 Ok(n) => return Ok(n),
                 Err(SessionError::Status(StatusCode::SessionExpired)) => {
                     self.session.enter().map_err(map_session)?;
@@ -257,9 +278,29 @@ pub fn open_passthrough(endpoint: &str, _timeout: Duration) -> Result<Passthroug
     }
 }
 
+/// Open a passthrough endpoint targeting a specific 7-bit downstream I2C address
+/// (e.g. `0x20` or `0x21`).
+pub fn open_passthrough_node(
+    endpoint: &str,
+    node: u8,
+    timeout: Duration,
+) -> Result<PassthroughBus, HostError> {
+    Ok(open_passthrough(endpoint, timeout)?.with_node(node))
+}
+
 /// Request bootloader entry using a fresh passthrough connection.
 pub fn request_bootloader(endpoint: &str, timeout: Duration) -> Result<(), HostError> {
     let mut bus = open_passthrough(endpoint, timeout)?;
+    bus.enter_bootloader()
+}
+
+/// Request bootloader entry on a specific 7-bit downstream I2C node address.
+pub fn request_bootloader_node(
+    endpoint: &str,
+    node: u8,
+    timeout: Duration,
+) -> Result<(), HostError> {
+    let mut bus = open_passthrough_node(endpoint, node, timeout)?;
     bus.enter_bootloader()
 }
 

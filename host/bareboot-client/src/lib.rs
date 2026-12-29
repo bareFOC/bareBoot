@@ -26,8 +26,8 @@ pub use transport::{HostBus, InMemoryBus};
 pub use multibus::{DiscoveredNode, MultibusByteIo, ProbeOutcome, SerialMultibusBus};
 pub use android_usb::AndroidUsbBus;
 pub use passthrough::{
-    open_passthrough, request_bootloader, PassthroughBus, ENTER_BOOTLOADER_STROBE, KATAPULT_BUS,
-    KATAPULT_NODE,
+    open_passthrough, open_passthrough_node, request_bootloader, request_bootloader_node,
+    PassthroughBus, ENTER_BOOTLOADER_STROBE, KATAPULT_BUS, KATAPULT_NODE,
 };
 pub use web_serial::WebSerialBus;
 #[cfg(target_os = "linux")]
