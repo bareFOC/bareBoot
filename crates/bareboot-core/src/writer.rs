@@ -253,12 +253,61 @@ impl<F: FlashTarget, const PAGE: usize> PagedWriter<F, PAGE> {
         Ok(self.pages_written)
     }
 
+    /// Incremental OTA helper: verify that the full flash page at `addr`
+    /// matches `expected_crc32`. If it matches (and the writer is currently
+    /// aligned at the start of that page), fold its contents into
+    /// `running_crc32`, advance the cursor past the page without erasing or
+    /// writing flash, and return `Ok((true, actual_crc))`. Otherwise leave
+    /// writer state unchanged and return `Ok((false, actual_crc))`.
+    pub fn skip_page_if_crc_matches(
+        &mut self,
+        addr: u32,
+        expected_crc32: u32,
+    ) -> Result<(bool, u32), CoreError> {
+        self.feed_watchdog();
+        if self.page_len != 0 || addr != self.cursor || addr != self.page_base {
+            return Err(CoreError::InvalidAddress);
+        }
+        if addr < self.config.app_base {
+            return Err(CoreError::InvalidAddress);
+        }
+        if self.config.app_end != 0 && addr.saturating_add(PAGE as u32) > self.config.app_end {
+            return Err(CoreError::InvalidAddress);
+        }
+        if PAGE == 0 || self.flash.page_size() != PAGE {
+            return Err(CoreError::Flash);
+        }
+        let saved_crc = self.running_crc32;
+        let mut page_crc = 0xFFFF_FFFFu32;
+        let mut next_running = saved_crc;
+        let mut buf = [0u8; 64];
+        let mut off = 0usize;
+        while off < PAGE {
+            let chunk = (PAGE - off).min(buf.len());
+            self.flash.read_bytes(addr + off as u32, &mut buf[..chunk])?;
+            page_crc = crate::crc32_update(page_crc, &buf[..chunk]);
+            next_running = crate::crc32_update(next_running, &buf[..chunk]);
+            off += chunk;
+        }
+        let actual = !page_crc;
+        self.feed_watchdog();
+        if actual == expected_crc32 {
+            self.running_crc32 = next_running;
+            self.cursor += PAGE as u32;
+            self.page_base += PAGE as u32;
+            self.written_len += PAGE as u32;
+            Ok((true, actual))
+        } else {
+            Ok((false, actual))
+        }
+    }
+
     /// Finalize commit state on `CMD_COMPLETE` with exact written length and CRC32.
     pub fn commit_valid(&mut self) -> Result<(), CoreError> {
+        if !self.update_started && self.existing_app_valid {
+            return Ok(());
+        }
         if self.written_len == 0 {
-            if self.existing_app_valid && !self.update_started {
-                return Ok(());
-            }
             return Err(CoreError::InvalidAddress);
         }
         self.feed_watchdog();

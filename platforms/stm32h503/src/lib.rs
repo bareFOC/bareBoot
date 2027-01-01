@@ -74,7 +74,7 @@ const SYST_CSR: *mut u32 = 0xE000_E010 as *mut u32;
 const SYST_RVR: *mut u32 = 0xE000_E014 as *mut u32;
 const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 
-const BLOCK_SIZE: usize = 496;
+const BLOCK_SIZE: usize = 1008;
 
 #[cfg(host_i3c)]
 const SOFTWARE_VERSION: &[u8] = b"bareboot-i3c-0.2";
@@ -275,12 +275,15 @@ const I2C_ISR_TXIS: u32 = 1 << 1;
 #[cfg(host_i2c)]
 const I2C_ISR_RXNE: u32 = 1 << 2;
 /// NVIC blocks (Cortex-M33): ISER/ICER word arrays + per-IRQ priority bytes.
-#[cfg(host_i2c)]
+#[cfg(any(host_i2c, host_uart_multibus))]
 const NVIC_ISER: *mut u32 = 0xE000_E100 as *mut u32;
-#[cfg(host_i2c)]
+#[cfg(any(host_i2c, host_uart_multibus))]
 const NVIC_ICER: *mut u32 = 0xE000_E180 as *mut u32;
 #[cfg(host_i2c)]
 const NVIC_IPR_BASE: u32 = 0xE000_E400;
+/// USART1 IRQ number on STM32H503 (RM0492 / stm32-metapac `stm32h503kb`: 58).
+#[cfg(host_uart_multibus)]
+const USART1_IRQ: u32 = 58;
 /// I2C EV/ER IRQ numbers (RM0492 interrupt table): I2C1_EV=51/I2C1_ER=52,
 /// I2C2_EV=53/I2C2_ER=54. Selected by the generated `I2C_BASE`.
 #[cfg(host_i2c)]
@@ -329,21 +332,29 @@ pub unsafe extern "C" fn I2C2_ER() {
     i2c_pump_isr();
 }
 
+#[cfg(host_uart_multibus)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn USART1() {
+    usart1_rx_isr();
+}
+
 #[unsafe(link_section = ".vector_table.interrupts")]
 #[unsafe(no_mangle)]
-// Interrupt table sized to the highest used IRQ (I2C2_ER = 54): the pump
-// handlers above occupy slots 51..54; every other slot parks in the default
-// handler. (Previously a single-entry polling table — the NOSTRETCH IRQ
-// byte pump is the first IRQ consumer in this bootloader; the arch layer
-// still masks all NVIC enables before jumping to the app.)
-pub static __INTERRUPTS: [unsafe extern "C" fn(); 55] = {
-    let mut table: [unsafe extern "C" fn(); 55] = [__boot_default_handler; 55];
+// Interrupt table sized to the highest used IRQ (USART1 = 58 on STM32H503,
+// I2C2_ER = 54): every unused slot parks in the default handler. The arch
+// layer masks all NVIC enables before jumping to the app.
+pub static __INTERRUPTS: [unsafe extern "C" fn(); 59] = {
+    let mut table: [unsafe extern "C" fn(); 59] = [__boot_default_handler; 59];
     #[cfg(host_i2c)]
     {
         table[51] = I2C1_EV;
         table[52] = I2C1_ER;
         table[53] = I2C2_EV;
         table[54] = I2C2_ER;
+    }
+    #[cfg(host_uart_multibus)]
+    {
+        table[58] = USART1;
     }
     table
 };
@@ -1602,6 +1613,86 @@ fn uart_multibus_set_up_mode(mode: BusDriveMode) {
 }
 
 #[cfg(host_uart_multibus)]
+const RX_RING_CAP: usize = 1024;
+#[cfg(host_uart_multibus)]
+static mut RX_RING_BUF: [u8; RX_RING_CAP] = [0u8; RX_RING_CAP];
+#[cfg(host_uart_multibus)]
+static RX_RING_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(host_uart_multibus)]
+static RX_RING_TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(host_uart_multibus)]
+#[inline(always)]
+fn rx_ring_push(byte: u8) {
+    use core::sync::atomic::Ordering;
+    let head = RX_RING_HEAD.load(Ordering::Relaxed);
+    let next = (head + 1) & (RX_RING_CAP - 1);
+    if next != RX_RING_TAIL.load(Ordering::Acquire) {
+        // SAFETY: single producer (USART1 ISR); consumer only reads strictly before HEAD.
+        unsafe {
+            let base = core::ptr::addr_of_mut!(RX_RING_BUF) as *mut u8;
+            write_volatile(base.add(head), byte);
+        }
+        RX_RING_HEAD.store(next, Ordering::Release);
+    }
+}
+
+#[cfg(host_uart_multibus)]
+#[inline(always)]
+fn rx_ring_pop() -> Option<u8> {
+    use core::sync::atomic::Ordering;
+    let tail = RX_RING_TAIL.load(Ordering::Relaxed);
+    if tail == RX_RING_HEAD.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: single consumer (main loop); producer never overwrites slot at TAIL.
+    let byte = unsafe {
+        let base = core::ptr::addr_of!(RX_RING_BUF) as *const u8;
+        read_volatile(base.add(tail))
+    };
+    RX_RING_TAIL.store((tail + 1) & (RX_RING_CAP - 1), Ordering::Release);
+    Some(byte)
+}
+
+#[cfg(host_uart_multibus)]
+#[inline(always)]
+fn rx_ring_clear() {
+    use core::sync::atomic::Ordering;
+    let head = RX_RING_HEAD.load(Ordering::Acquire);
+    RX_RING_TAIL.store(head, Ordering::Release);
+}
+
+#[cfg(host_uart_multibus)]
+fn usart1_rx_isr() {
+    // SAFETY: USART1 ISR/ICR/RDR are mapped; clear sticky errors and drain RDR
+    // into the lock-free SPSC ring buffer (bounded to 32 bytes per entry).
+    unsafe {
+        let mut spins = 0u32;
+        loop {
+            let isr = read_volatile(USART_ISR);
+            let errs = isr & 0x0F; // PE | FE | NE | ORE
+            if errs != 0 {
+                write_volatile(USART_ICR, errs);
+            }
+            if (isr & (1 << 5)) != 0 && spins < 32 {
+                let b = (read_volatile(USART_RDR) & 0xFF) as u8;
+                rx_ring_push(b);
+                spins += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(host_uart_multibus)]
+#[inline(always)]
+fn usart1_brr_rounded(baud: u32) -> u32 {
+    let b = baud.max(1200);
+    ((SYSCLK_HZ + b / 2) / b).max(16)
+}
+
+#[cfg(host_uart_multibus)]
 struct H5UartMultibusHal {
     iwdg_active: bool,
 }
@@ -1609,6 +1700,7 @@ struct H5UartMultibusHal {
 #[cfg(host_uart_multibus)]
 impl H5UartMultibusHal {
     fn new(iwdg_active: bool) -> Self {
+        rx_ring_clear();
         // SAFETY: RCC/GPIO/USART1 are mapped and clock-enabled. In split
         // two-wire mode, DOWN is the USART RX pin (host TX -> node) and UP
         // starts floating (RxIdle). In single-wire HDSEL mode, only the TX
@@ -1624,10 +1716,14 @@ impl H5UartMultibusHal {
             write_volatile(USART_CR3, 1 << 3); // HDSEL = 1 (single-wire half-duplex on TX pin)
             #[cfg(not(uart_wire_single_hdsel))]
             write_volatile(USART_CR3, 0);
-            let brr = (SYSCLK_HZ / bareboot_protocol::multibus::BOOT_BAUD).max(16);
+            let brr = usart1_brr_rounded(bareboot_protocol::multibus::BOOT_BAUD);
             write_volatile(USART_BRR, brr);
             write_volatile(USART_ICR, 0xFFFF_FFFF);
-            write_volatile(USART_CR1, (1 << 0) | (1 << 2) | (1 << 3)); // UE | RE | TE
+            write_volatile(USART_CR1, (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5)); // UE | RE | TE | RXNEIE
+            write_volatile(
+                NVIC_ISER.add((USART1_IRQ / 32) as usize),
+                1u32 << (USART1_IRQ % 32),
+            );
         }
         uart_multibus_set_up_mode(BusDriveMode::RxIdle);
         Self { iwdg_active }
@@ -1646,29 +1742,18 @@ impl UartMultibusHal for H5UartMultibusHal {
         unsafe {
             let cr1 = read_volatile(USART_CR1);
             write_volatile(USART_CR1, cr1 & !1);
-            let brr = (SYSCLK_HZ / baud.max(1200)).max(16);
+            let brr = usart1_brr_rounded(baud);
             write_volatile(USART_BRR, brr);
             write_volatile(USART_CR1, cr1 | 1);
         }
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
-        // SAFETY: USART_ISR/RDR are mapped; RDR is only read when RXNE is set.
-        unsafe {
-            let isr = read_volatile(USART_ISR);
-            let errs = isr & 0x0F; // PE | FE | NE | ORE
-            if errs != 0 {
-                write_volatile(USART_ICR, errs);
-            }
-            if isr & (1 << 5) != 0 {
-                if self.iwdg_active {
-                    iwdg_feed();
-                }
-                Some((read_volatile(USART_RDR) & 0xFF) as u8)
-            } else {
-                None
-            }
+        let b = rx_ring_pop();
+        if b.is_some() && self.iwdg_active {
+            iwdg_feed();
         }
+        b
     }
 
     fn write_byte_blocking(&mut self, byte: u8) {
@@ -1721,7 +1806,8 @@ impl UartMultibusHal for H5UartMultibusHal {
     }
 
     fn flush_rx(&mut self) {
-        // SAFETY: Drain RDR while RXNE (bit 5) is set to discard single-wire echo.
+        // SAFETY: Drain RDR while RXNE (bit 5) is set and clear the SPSC ring
+        // buffer to discard any single-wire echo bytes.
         unsafe {
             let mut spins = 0u32;
             while (read_volatile(USART_ISR) & (1 << 5)) != 0 && spins < 64 {
@@ -1729,6 +1815,7 @@ impl UartMultibusHal for H5UartMultibusHal {
                 spins += 1;
             }
         }
+        rx_ring_clear();
     }
 
     fn persist_session_addr(&mut self, _addr: u8) {
@@ -1803,9 +1890,13 @@ impl BusTransport for UartMultibusBootTransport {
         all_leds_off();
         // Session handoff (task 3.1): mailbox (addr, baud), never flash.
         write_app_handoff_mailbox_uart_multibus(self.inner.own_addr(), self.inner.baud());
-        // SAFETY: disable USART1 and release DOWN/UP to analog before
-        // jumping, so the app owns the pins from a clean state.
+        // SAFETY: mask USART1 IRQ, disable USART1, and release DOWN/UP to
+        // analog before jumping, so the app owns the pins and NVIC cleanly.
         unsafe {
+            write_volatile(
+                NVIC_ICER.add((USART1_IRQ / 32) as usize),
+                1u32 << (USART1_IRQ % 32),
+            );
             write_volatile(USART_CR1, 0);
             #[cfg(not(uart_wire_single_hdsel))]
             set_pin_analog(HOST_DOWN_PORT, HOST_DOWN_PIN);

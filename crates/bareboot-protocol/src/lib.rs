@@ -31,7 +31,7 @@ pub use bare_commons::{boot, crc, multibus_wire};
 
 pub const HEADER: [u8; 2] = [0x01, 0x88];
 pub const TRAILER: [u8; 2] = [0x99, 0x03];
-pub const MAX_FRAME_BYTES: usize = 512;
+pub const MAX_FRAME_BYTES: usize = 1024;
 
 /// Boot magic tokens and mailbox constants, canonical in
 /// `bare_commons::boot` and re-exported here so existing
@@ -71,6 +71,8 @@ pub mod commands {
     pub const GET_CANBUS_ID: u8 = 0x16;
     /// Diagnostic: report commit state + app CRC (host debug).
     pub const DIAG: u8 = 0x17;
+    /// Incremental OTA: compare flash page CRC32 against expected; skip page on match.
+    pub const SECTOR_CHECK: u8 = 0x18;
 }
 
 pub mod responses {

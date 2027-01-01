@@ -57,7 +57,10 @@ where
             let addr = read_u32_le(payload, 0);
             let data = &payload[4..];
             let block_size = writer.config().block_size;
-            if data.len() != block_size {
+            if data.is_empty()
+                || data.len() > block_size
+                || (data.len() != block_size && data.len() % 16 != 0)
+            {
                 return encode_command_error(output);
             }
             match writer.write_block(addr, data) {
@@ -99,6 +102,24 @@ where
                     ack_payload[8..8 + block_size].copy_from_slice(&data[..block_size]);
                     bareboot_protocol::encode_frame(responses::ACK, &ack_payload[..8 + block_size], output)
                         .map_err(|_| CoreError::BufferTooSmall)
+                }
+                Err(_) => encode_command_error(output),
+            }
+        }
+        commands::SECTOR_CHECK => {
+            if payload.len() < 8 {
+                return encode_command_error(output);
+            }
+            let addr = read_u32_le(payload, 0);
+            let expected_crc = read_u32_le(payload, 4);
+            match writer.skip_page_if_crc_matches(addr, expected_crc) {
+                Ok((skipped, actual_crc)) => {
+                    let mut ack_payload = [0u8; 16];
+                    write_u32_le(&mut ack_payload, 0, commands::SECTOR_CHECK as u32);
+                    write_u32_le(&mut ack_payload, 4, addr);
+                    write_u32_le(&mut ack_payload, 8, skipped as u32);
+                    write_u32_le(&mut ack_payload, 12, actual_crc);
+                    encode_ack(responses::ACK, &ack_payload, output)
                 }
                 Err(_) => encode_command_error(output),
             }
