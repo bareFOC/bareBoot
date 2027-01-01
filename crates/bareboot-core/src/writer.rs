@@ -544,8 +544,8 @@ mod tests {
         let mut payload = [0u8; 36];
         payload[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
         payload[4..36].copy_from_slice(&[0x42u8; 32]);
-        let mut frame = [0u8; 192];
-        let mut out = [0u8; 192];
+        let mut frame = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
+        let mut out = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
         let flen = bareboot_protocol::encode_frame(
             bareboot_protocol::commands::RX_BLOCK,
             &payload,

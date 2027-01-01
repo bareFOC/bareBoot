@@ -323,8 +323,8 @@ pub struct BootRunner<
     tx_drain_ms: u32,
     flash_error: bool,
     led_on: bool,
-    rx_buf: [u8; 256],
-    tx_buf: [u8; 256],
+    rx_buf: [u8; bareboot_protocol::MAX_FRAME_BYTES],
+    tx_buf: [u8; bareboot_protocol::MAX_FRAME_BYTES],
 }
 
 impl<
@@ -406,8 +406,8 @@ impl<
             tx_drain_ms: 0,
             flash_error: false,
             led_on: false,
-            rx_buf: [0u8; 256],
-            tx_buf: [0u8; 256],
+            rx_buf: [0u8; bareboot_protocol::MAX_FRAME_BYTES],
+            tx_buf: [0u8; bareboot_protocol::MAX_FRAME_BYTES],
         };
         #[cfg(feature = "led-patterns")]
         {
@@ -789,11 +789,11 @@ mod tests {
     }
 
     struct MockTransport {
-        rx_queue: [[u8; 192]; 8],
+        rx_queue: [[u8; bareboot_protocol::MAX_FRAME_BYTES]; 8],
         rx_lens: [usize; 8],
         rx_head: usize,
         rx_tail: usize,
-        tx_frames: [[u8; 192]; 8],
+        tx_frames: [[u8; bareboot_protocol::MAX_FRAME_BYTES]; 8],
         tx_lens: [usize; 8],
         tx_count: usize,
         stuck_tx_busy: bool,
@@ -805,11 +805,11 @@ mod tests {
     impl MockTransport {
         fn new() -> Self {
             Self {
-                rx_queue: [[0; 192]; 8],
+                rx_queue: [[0; bareboot_protocol::MAX_FRAME_BYTES]; 8],
                 rx_lens: [0; 8],
                 rx_head: 0,
                 rx_tail: 0,
-                tx_frames: [[0; 192]; 8],
+                tx_frames: [[0; bareboot_protocol::MAX_FRAME_BYTES]; 8],
                 tx_lens: [0; 8],
                 tx_count: 0,
                 stuck_tx_busy: false,
@@ -1077,7 +1077,7 @@ mod tests {
         page[4..8].copy_from_slice(&(APP_BASE + 0x11).to_le_bytes());
         page[0x10..0x14].copy_from_slice(&[0x80, 0xB5, 0x00, 0xAF]);
 
-        let mut fbuf = [0u8; 192];
+        let mut fbuf = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
         let l1 = encode_frame(commands::CONNECT, &[], &mut fbuf).unwrap();
         transport.push_rx(&fbuf[..l1]);
 
@@ -1124,7 +1124,7 @@ mod tests {
         // bootloader must reject COMPLETE, stay listening, and allow a
         // corrected retry in the same session.
         let mk_frame = |transport: &mut MockTransport, cmd: u8, payload: &[u8]| {
-            let mut fbuf = [0u8; 192];
+            let mut fbuf = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
             let n = encode_frame(cmd, payload, &mut fbuf).unwrap();
             transport.push_rx(&fbuf[..n]);
         };
@@ -1205,7 +1205,7 @@ mod tests {
             (commands::COMPLETE, &[][..]),
             (commands::COMPLETE, &[][..]),
         ] {
-            let mut fbuf = [0u8; 192];
+            let mut fbuf = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
             let n = encode_frame(cmd, p, &mut fbuf).unwrap();
             transport.push_rx(&fbuf[..n]);
         }
@@ -1606,7 +1606,7 @@ mod tests {
         let mut payload = [0u8; 68];
         payload[0..4].copy_from_slice(&APP_BASE.to_le_bytes());
         payload[4..].copy_from_slice(&page);
-        let mut fbuf = [0u8; 192];
+        let mut fbuf = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
         let l = encode_frame(commands::RX_BLOCK, &payload, &mut fbuf).unwrap();
         transport.push_rx(&fbuf[..l]);
         transport.push_event(PollEvent::BusError);

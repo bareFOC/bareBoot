@@ -31,7 +31,7 @@ pub use bare_commons::{boot, crc, multibus_wire};
 
 pub const HEADER: [u8; 2] = [0x01, 0x88];
 pub const TRAILER: [u8; 2] = [0x99, 0x03];
-pub const MAX_FRAME_BYTES: usize = 192;
+pub const MAX_FRAME_BYTES: usize = 512;
 
 /// Boot magic tokens and mailbox constants, canonical in
 /// `bare_commons::boot` and re-exported here so existing

@@ -115,7 +115,7 @@ fn crc16_update(mut crc: u16, byte: u8) -> u16 {
 /// Encode one envelope frame into `out`; returns the frame length.
 ///
 /// Fails with [`ProtocolError::InvalidFrame`] when the payload exceeds the
-/// 512-byte wire cap, or the 192-byte channel-1 cap.
+/// 512-byte wire/channel-1 cap.
 pub fn encode_envelope(
     addr: u8,
     ctrl_byte: u8,
@@ -736,16 +736,22 @@ mod tests {
 
     #[test]
     fn channel1_len_cap_enforced() {
-        let payload = [0u8; 200];
+        let payload = [0u8; MAX_CHANNEL1_PAYLOAD + 1];
         let mut out = [0u8; MAX_ENVELOPE_FRAME_BYTES];
         assert!(encode_envelope(0x30, ctrl(CHANNEL_BAREBOOT, false), &payload, &mut out).is_err());
-        assert!(encode_envelope(0x30, ctrl(CHANNEL_APP, false), &payload, &mut out).is_ok());
-        // A hand-crafted channel-1 frame over 192 B is BadLength at header.
+        assert!(encode_envelope(
+            0x30,
+            ctrl(CHANNEL_BAREBOOT, false),
+            &payload[..MAX_CHANNEL1_PAYLOAD],
+            &mut out
+        )
+        .is_ok());
+        // A hand-crafted channel-1 frame over MAX_CHANNEL1_PAYLOAD is BadLength at header.
         let mut wire = [0u8; MAX_ENVELOPE_FRAME_BYTES];
         wire[0..2].copy_from_slice(&ENVELOPE_PREAMBLE);
         wire[2] = 0x30;
         wire[3] = ctrl(CHANNEL_BAREBOOT, false);
-        wire[4..6].copy_from_slice(&200u16.to_le_bytes());
+        wire[4..6].copy_from_slice(&((MAX_CHANNEL1_PAYLOAD + 1) as u16).to_le_bytes());
         let mut p = EnvelopeParser::new(0x30, 50);
         let mut ev = EnvelopeEvent::None;
         for &b in &wire[..6] {

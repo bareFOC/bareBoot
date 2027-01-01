@@ -74,7 +74,7 @@ const SYST_CSR: *mut u32 = 0xE000_E010 as *mut u32;
 const SYST_RVR: *mut u32 = 0xE000_E014 as *mut u32;
 const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 
-const BLOCK_SIZE: usize = 64;
+const BLOCK_SIZE: usize = 496;
 
 #[cfg(host_i3c)]
 const SOFTWARE_VERSION: &[u8] = b"bareboot-i3c-0.2";

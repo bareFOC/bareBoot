@@ -520,9 +520,9 @@ mod advanced_tests {
         let mut payload = [0u8; 68];
         payload[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
         payload[4..].copy_from_slice(&block);
-        let mut frame = [0u8; 192];
+        let mut frame = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
         let flen = bareboot_protocol::encode_frame(bareboot_protocol::commands::RX_BLOCK, &payload, &mut frame).unwrap();
-        let mut out = [0u8; 192];
+        let mut out = [0u8; bareboot_protocol::MAX_FRAME_BYTES];
         let rlen = dispatch_one(&mut writer, &frame[..flen], &mut out).unwrap();
         assert!(rlen > 0);
         let stored = writer.read_bytes(0x1000, &mut [0u8;64]).is_ok();
