@@ -1068,6 +1068,13 @@ pub trait UartMultibusHal {
     /// Clear sticky RX line errors (PE/FE/NE/ORE class) so they cannot
     /// wedge the receiver.
     fn clear_rx_errors(&mut self);
+    /// Enable (`true`) or mute (`false`) the hardware receiver (`CR1.RE`).
+    /// Used in single-wire half-duplex modes (`uart-single-wire`) to suppress
+    /// local TX echo. Default is a no-op for split two-wire and RS-485 HALs.
+    fn set_rx_enabled(&mut self, _enable: bool) {}
+    /// Drain any stale bytes from the hardware RX register/FIFO after TX
+    /// completes (`TC`). Default is a no-op for split two-wire and RS-485 HALs.
+    fn flush_rx(&mut self) {}
     /// Commissioning-only hook: persist `addr` to the board's static-address
     /// slot (`BBADDR01`). Called only for `ASSIGN_ADDR` with `persist=1`;
     /// default is a no-op (volatile addressing is the default).
@@ -1105,6 +1112,7 @@ pub struct UartMultibusTransport<H: UartMultibusHal> {
     pending_baud_ms: u32,
     revert_ms: Option<u32>,
     last_persist_request: Option<u8>,
+    echo_suppress: bool,
 }
 
 impl<H: UartMultibusHal> UartMultibusTransport<H> {
@@ -1139,7 +1147,22 @@ impl<H: UartMultibusHal> UartMultibusTransport<H> {
             pending_baud_ms: 0,
             revert_ms: None,
             last_persist_request: None,
+            echo_suppress: false,
         }
+    }
+
+    /// Enable or disable single-wire half-duplex echo suppression (`RE` mute,
+    /// wait `TC`, release to `RxIdle`, `flush_rx` + `clear_rx_errors`, `RE`
+    /// re-enable). Defaults to `false` so split two-wire and RS-485 builds
+    /// keep identical behavior.
+    pub fn set_echo_suppress(&mut self, enable: bool) {
+        self.echo_suppress = enable;
+    }
+
+    /// Builder-style helper to enable single-wire half-duplex echo suppression.
+    pub fn with_echo_suppress(mut self, enable: bool) -> Self {
+        self.echo_suppress = enable;
+        self
     }
 
     pub fn hal(&mut self) -> &mut H {
@@ -1198,6 +1221,9 @@ impl<H: UartMultibusHal> UartMultibusTransport<H> {
         let Ok(n) = encode_envelope(addr, ctrl_byte, payload, &mut frame) else {
             return;
         };
+        if self.echo_suppress {
+            self.hal.set_rx_enabled(false);
+        }
         self.hal.set_tx_enable(true);
         self.hal.set_tx_mode(mode);
         for &b in &frame[..n] {
@@ -1206,6 +1232,11 @@ impl<H: UartMultibusHal> UartMultibusTransport<H> {
         self.hal.flush_tc();
         self.hal.set_tx_mode(BusDriveMode::RxIdle);
         self.hal.set_tx_enable(false);
+        if self.echo_suppress {
+            self.hal.flush_rx();
+            self.hal.clear_rx_errors();
+            self.hal.set_rx_enabled(true);
+        }
     }
 
     /// Channel-0 handling. Returns `true` when this node participated
@@ -1270,7 +1301,7 @@ impl<H: UartMultibusHal> UartMultibusTransport<H> {
                 let Some(baud) = c::parse_set_baud(payload) else {
                     return false;
                 };
-                if baud == 0 || baud > bareboot_protocol::multibus::MAX_BAUD {
+                if !bareboot_protocol::multibus::is_valid_baud(baud) {
                     return false;
                 }
                 // Broadcast SET_BAUD is strictly no-ACK (simultaneous ACKs
@@ -1460,6 +1491,9 @@ impl<H: UartMultibusHal> bareboot_core::BusTransport for UartMultibusTransport<H
     fn send_tx(&mut self, frame: &[u8]) -> Result<(), bareboot_core::CoreError> {
         if self.raw_latched {
             // Direct mode: bare Katapult reply, mirroring the raw request.
+            if self.echo_suppress {
+                self.hal.set_rx_enabled(false);
+            }
             self.hal.set_tx_enable(true);
             self.hal.set_tx_mode(BusDriveMode::TxPushPull);
             for &b in frame {
@@ -1468,6 +1502,11 @@ impl<H: UartMultibusHal> bareboot_core::BusTransport for UartMultibusTransport<H
             self.hal.flush_tc();
             self.hal.set_tx_mode(BusDriveMode::RxIdle);
             self.hal.set_tx_enable(false);
+            if self.echo_suppress {
+                self.hal.flush_rx();
+                self.hal.clear_rx_errors();
+                self.hal.set_rx_enabled(true);
+            }
             Ok(())
         } else {
             use bareboot_protocol::multibus::{ctrl, CHANNEL_BAREBOOT};
@@ -2183,6 +2222,8 @@ mod multibus_tests {
         bauds_len: usize,
         persists: [u8; 8],
         persists_len: usize,
+        events: [&'static str; 64],
+        events_len: usize,
     }
 
     impl MockMultibusHal {
@@ -2201,7 +2242,18 @@ mod multibus_tests {
                 bauds_len: 0,
                 persists: [0; 8],
                 persists_len: 0,
+                events: [""; 64],
+                events_len: 0,
             }
+        }
+        fn push_event(&mut self, ev: &'static str) {
+            if self.events_len < self.events.len() {
+                self.events[self.events_len] = ev;
+                self.events_len += 1;
+            }
+        }
+        fn event_seq(&self) -> &[&'static str] {
+            &self.events[..self.events_len]
         }
         fn queue(&mut self, data: &[u8]) {
             self.rx[self.rx_len..self.rx_len + data.len()].copy_from_slice(data);
@@ -2217,6 +2269,7 @@ mod multibus_tests {
             self.tx_len = 0;
             self.modes_len = 0;
             self.enables_len = 0;
+            self.events_len = 0;
         }
     }
 
@@ -2224,6 +2277,11 @@ mod multibus_tests {
         fn set_tx_mode(&mut self, mode: BusDriveMode) {
             self.modes[self.modes_len] = mode;
             self.modes_len += 1;
+            self.push_event(match mode {
+                BusDriveMode::RxIdle => "mode:idle",
+                BusDriveMode::TxOpenDrain => "mode:od",
+                BusDriveMode::TxPushPull => "mode:pp",
+            });
         }
         fn set_baud(&mut self, baud: u32) {
             self.bauds[self.bauds_len] = baud;
@@ -2242,12 +2300,23 @@ mod multibus_tests {
             self.tx[self.tx_len] = byte;
             self.tx_len += 1;
         }
-        fn wait_tx_complete(&mut self) {}
+        fn wait_tx_complete(&mut self) {
+            self.push_event("tc");
+        }
         fn set_tx_enable(&mut self, enable: bool) {
             self.enables[self.enables_len] = enable;
             self.enables_len += 1;
         }
-        fn clear_rx_errors(&mut self) {}
+        fn set_rx_enabled(&mut self, enable: bool) {
+            self.push_event(if enable { "re:on" } else { "re:off" });
+        }
+        fn flush_rx(&mut self) {
+            self.push_event("flush_rx");
+            self.rx_pos = self.rx_len;
+        }
+        fn clear_rx_errors(&mut self) {
+            self.push_event("clear_err");
+        }
         fn persist_session_addr(&mut self, addr: u8) {
             self.persists[self.persists_len] = addr;
             self.persists_len += 1;
@@ -2625,5 +2694,40 @@ mod multibus_tests {
         let mut t = transport(MockMultibusHal::new(), ME);
         t.prepare_for_jump();
         assert_eq!(t.hal().mode_seq(), &[BusDriveMode::RxIdle]);
+    }
+
+    #[test]
+    fn single_wire_echo_suppress_turnaround_order() {
+        let mut t = transport(MockMultibusHal::new(), ME).with_echo_suppress(true);
+        t.hal().queue(&[0xEE, 0xFF]); // stale echo bytes waiting in RDR
+        t.send_tx(&[0x01, 0x02]).expect("send_tx ok");
+        assert_eq!(
+            t.hal().event_seq(),
+            &[
+                "re:off",
+                "mode:pp",
+                "tc",
+                "mode:idle",
+                "flush_rx",
+                "clear_err",
+                "re:on",
+            ]
+        );
+        assert_eq!(
+            t.hal().try_read_byte(),
+            None,
+            "flush_rx must drain stale echo bytes"
+        );
+    }
+
+    #[test]
+    fn split_wire_skips_rx_mute_and_flush() {
+        let mut t = transport(MockMultibusHal::new(), ME);
+        t.send_tx(&[0x01, 0x02]).expect("send_tx ok");
+        assert_eq!(
+            t.hal().event_seq(),
+            &["mode:pp", "tc", "mode:idle"],
+            "split two-wire must not mute RE or flush RX"
+        );
     }
 }

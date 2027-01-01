@@ -11,11 +11,11 @@
 //! * `udp` — datagram stream on port 7779.
 //! * `wasm` — async WebSerial adapter built on the same framer.
 //!
-//! # Wire format (protocol v1.1)
+//! # Wire format (protocol v2)
 //!
 //! ```text
-//! [0xA5][version][opcode][bus][node][hi][lo][len][payload ...][crc16]
-//!    0     1        2      3    4    5   6    7      8..8+len   +2
+//! [0xA5][version=0x02][opcode][bus][node][hi][lo][len_lo][len_hi][payload ...][crc16_le]
+//!    0        1          2      3    4    5   6     7       8      9..9+len       +2
 //! ```
 //!
 //! Requests use `[hi, lo]` as a big-endian register pointer, except
@@ -23,10 +23,11 @@
 //! use `hi` for the [`StatusCode`] and `lo` for flags. CRC-16/CCITT-FALSE is
 //! appended little-endian.
 //!
-//! v1.1 refreshes the 500 ms watchdog on **any** valid command, so a host
-//! no longer has to send `OP_ENTER` before every transaction. `OP_RAW_WRITE`
-//! and `OP_RAW_READ` carry raw downstream bus bytes without the old
-//! `0x0188` / `0xFFFF` register-pointer overloading.
+//! Protocol v2 raises [`PT_MAX_PAYLOAD`] to 512 bytes with a 2-byte LE length
+//! field, adds an explicit [`BusDescriptor`] manifest to `OP_GET_INFO`,
+//! introduces `OP_DISCOVER` (`0x05`) for UDP auto-discovery,
+//! `OP_SET_BUS_CONFIG` (`0x15`) for single-frame bus configuration, and
+//! safety-gated host OTA opcodes (`0x40..=0x43`).
 
 #![no_std]
 
@@ -38,7 +39,10 @@ pub mod codec;
 pub mod framer;
 pub mod server;
 
-pub use buses::{BusAccess, LocalControlTable};
+pub use buses::{
+    strip_tx_echo, verify_and_strip_tx_echo, BusAccess, HostOtaPort, LocalControlTable,
+    Rs485Turnaround,
+};
 pub use codec::*;
 pub use framer::PassthroughFramer;
 pub use server::{Mode, PassthroughServer, ServerError};

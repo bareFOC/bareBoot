@@ -1360,6 +1360,8 @@ const USART1_BASE: u32 = 0x4001_3800;
 const USART_CR1: *mut u32 = USART1_BASE as *mut u32;
 #[cfg(any(host_uart, host_uart_multibus))]
 const USART_CR2: *mut u32 = (USART1_BASE + 0x04) as *mut u32;
+#[cfg(host_uart_multibus)]
+const USART_CR3: *mut u32 = (USART1_BASE + 0x08) as *mut u32;
 #[cfg(any(host_uart, host_uart_multibus))]
 const USART_BRR: *mut u32 = (USART1_BASE + 0x0C) as *mut u32;
 #[cfg(any(host_uart, host_uart_multibus))]
@@ -1565,6 +1567,17 @@ fn uart_multibus_set_up_mode(mode: BusDriveMode) {
     unsafe {
         write_volatile(pupdr, read_volatile(pupdr) & !(0x03 << shift2));
         match mode {
+            #[cfg(uart_wire_single_hdsel)]
+            BusDriveMode::RxIdle => {
+                // Single-wire HDSEL: keep pin connected to USART AF in
+                // open-drain mode so idle-HIGH releases the bus (Hi-Z) while
+                // RX stays wired internally to the pin.
+                write_volatile(afr, (read_volatile(afr) & !(0x0F << shift4)) | ((HOST_AF as u32) << shift4));
+                write_volatile(otyper, read_volatile(otyper) | (1u32 << HOST_UP_PIN));
+                write_volatile(ospeedr, (read_volatile(ospeedr) & !(0x03 << shift2)) | (0x01 << shift2));
+                write_volatile(moder, (read_volatile(moder) & !(0x03 << shift2)) | (0x02 << shift2));
+            }
+            #[cfg(not(uart_wire_single_hdsel))]
             BusDriveMode::RxIdle => {
                 // Floating input: MODER=00, push-pull output stage off.
                 write_volatile(moder, read_volatile(moder) & !(0x03 << shift2));
@@ -1596,13 +1609,21 @@ struct H5UartMultibusHal {
 #[cfg(host_uart_multibus)]
 impl H5UartMultibusHal {
     fn new(iwdg_active: bool) -> Self {
-        // SAFETY: RCC/GPIO/USART1 are mapped and clock-enabled; DOWN is the
-        // USART RX function (host TX -> node), UP starts floating (RxIdle).
-        // CR2 is written 0, leaving the SWAP bit clear (see section note).
+        // SAFETY: RCC/GPIO/USART1 are mapped and clock-enabled. In split
+        // two-wire mode, DOWN is the USART RX pin (host TX -> node) and UP
+        // starts floating (RxIdle). In single-wire HDSEL mode, only the TX
+        // pin (data_pin, e.g. PB6) is configured and USART_CR3.HDSEL is set,
+        // leaving the RX pin (e.g. PB7) untouched. CR2 is written 0, leaving
+        // the SWAP bit clear (see section note).
         unsafe {
+            #[cfg(not(uart_wire_single_hdsel))]
             configure_af_pin(HOST_DOWN_PORT, HOST_DOWN_PIN, HOST_AF);
             write_volatile(USART_CR1, 0);
             write_volatile(USART_CR2, 0);
+            #[cfg(uart_wire_single_hdsel)]
+            write_volatile(USART_CR3, 1 << 3); // HDSEL = 1 (single-wire half-duplex on TX pin)
+            #[cfg(not(uart_wire_single_hdsel))]
+            write_volatile(USART_CR3, 0);
             let brr = (SYSCLK_HZ / bareboot_protocol::multibus::BOOT_BAUD).max(16);
             write_volatile(USART_BRR, brr);
             write_volatile(USART_ICR, 0xFFFF_FFFF);
@@ -1687,6 +1708,29 @@ impl UartMultibusHal for H5UartMultibusHal {
         }
     }
 
+    fn set_rx_enabled(&mut self, enable: bool) {
+        // SAFETY: USART_CR1.RE (bit 2) toggles receiver without disabling UE.
+        unsafe {
+            let cr1 = read_volatile(USART_CR1);
+            if enable {
+                write_volatile(USART_CR1, cr1 | (1 << 2));
+            } else {
+                write_volatile(USART_CR1, cr1 & !(1 << 2));
+            }
+        }
+    }
+
+    fn flush_rx(&mut self) {
+        // SAFETY: Drain RDR while RXNE (bit 5) is set to discard single-wire echo.
+        unsafe {
+            let mut spins = 0u32;
+            while (read_volatile(USART_ISR) & (1 << 5)) != 0 && spins < 64 {
+                let _ = read_volatile(USART_RDR);
+                spins += 1;
+            }
+        }
+    }
+
     fn persist_session_addr(&mut self, _addr: u8) {
         // Commissioning-only slot writes are patched into the .bin before
         // SWD programming (`flash_bareboot_swd.py --addr`, the existing
@@ -1709,13 +1753,16 @@ struct UartMultibusBootTransport {
 #[cfg(host_uart_multibus)]
 impl UartMultibusBootTransport {
     fn new(node_addr: u8, node_uid: u64, iwdg_active: bool) -> Self {
+        let inner = UartMultibusTransport::new(
+            H5UartMultibusHal::new(iwdg_active),
+            node_addr,
+            node_uid,
+            MultibusNodeState::Bootloader,
+        );
+        #[cfg(uart_wire_single_hdsel)]
+        let inner = inner.with_echo_suppress(true);
         Self {
-            inner: UartMultibusTransport::new(
-                H5UartMultibusHal::new(iwdg_active),
-                node_addr,
-                node_uid,
-                MultibusNodeState::Bootloader,
-            ),
+            inner,
             comm_pulse_ms: 0,
         }
     }
@@ -1760,6 +1807,7 @@ impl BusTransport for UartMultibusBootTransport {
         // jumping, so the app owns the pins from a clean state.
         unsafe {
             write_volatile(USART_CR1, 0);
+            #[cfg(not(uart_wire_single_hdsel))]
             set_pin_analog(HOST_DOWN_PORT, HOST_DOWN_PIN);
             set_pin_analog(HOST_UP_PORT, HOST_UP_PIN);
         }
@@ -2350,8 +2398,10 @@ pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut 
         i += 4;
     }
     while i < n {
-        // SAFETY: `i < n` bound as above.
-        unsafe { dst.add(i).write(src.add(i).read()) };
+        // SAFETY: `i < n` bound as above. Volatile prevents LLVM's
+        // LoopIdiomRecognize from turning this tail loop into a recursive
+        // `__aeabi_memcpy` call.
+        unsafe { dst.add(i).write_volatile(src.add(i).read_volatile()) };
         i += 1;
     }
     dst
@@ -2370,7 +2420,9 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut
         while i > 0 {
             i -= 1;
             // SAFETY: backwards copy keeps src[i] unread-until-copied.
-            unsafe { dst.add(i).write(src.add(i).read()) };
+            // Volatile prevents LLVM from rewriting this loop into a
+            // recursive `__aeabi_memmove` call.
+            unsafe { dst.add(i).write_volatile(src.add(i).read_volatile()) };
         }
         dst
     }
@@ -2394,8 +2446,10 @@ unsafe fn memset_impl(dst: *mut u8, v: u8, n: usize) {
         i += 4;
     }
     while i < n {
-        // SAFETY: `i < n` bound.
-        unsafe { dst.add(i).write(v) };
+        // SAFETY: `i < n` bound. Volatile prevents LLVM's LoopIdiomRecognize
+        // from rewriting this tail loop into a call to `__aeabi_memset`,
+        // which infinitely recurses back into `memset_impl` when `n % 4 != 0`.
+        unsafe { dst.add(i).write_volatile(v) };
         i += 1;
     }
 }

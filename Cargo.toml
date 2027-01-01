@@ -18,6 +18,7 @@ exclude = [
     "platforms/rp2040",
     "platforms/py32f072",
     "platforms/ch32v203",
+    "platforms/ch32l103",
     "platforms/nrf52840",
     "tests/blink-test",
     "tests/flashprobe",

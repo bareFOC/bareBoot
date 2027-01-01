@@ -17,12 +17,13 @@ use embedded_io::{Error as IoError, ErrorKind as IoErrorKind, Read as IoRead, Wr
 
 use crate::buses::BusAccess;
 use crate::codec::{
-    bus_kind, decode_frame, encode_frame, response_opcode, BusKind, DeviceInfo, Frame, FrameError,
-    StatusCode, BUS_CAP_LOCAL, BUS_LOCAL, DEFAULT_WATCHDOG_MS, DEVICE_INFO_LEN,
-    LOCAL_REG_WATCHDOG_TIMEOUT_MS, MAX_FRAME_LEN, OP_EMERGENCY_STOP, OP_ENTER, OP_EXIT,
-    OP_GET_INFO, OP_KEEPALIVE, OP_PING, OP_RAW_READ, OP_RAW_WRITE, OP_READ, OP_SCAN_BUS,
-    OP_SYNC_WRITE, OP_WRITE, PROTOCOL_VERSION, PT_HEADER_LEN, PT_MAX_PAYLOAD, PT_OVERHEAD,
-    PT_SYNC, SCAN_MASK_LEN,
+    bus_kind, decode_frame, encode_device_manifest, encode_frame, response_opcode, BusDescriptor,
+    BusKind, BusMode, DeviceInfo, Frame, FrameError, StatusCode, BUS_CAP_LOCAL, BUS_LOCAL,
+    DEFAULT_WATCHDOG_MS, LOCAL_REG_WATCHDOG_TIMEOUT_MS, MAX_BUS_DESCRIPTORS, MAX_FRAME_LEN,
+    OP_DISCOVER, OP_EMERGENCY_STOP, OP_ENTER, OP_EXIT, OP_GET_INFO, OP_KEEPALIVE, OP_OTA_BEGIN,
+    OP_OTA_COMMIT, OP_OTA_REBOOT, OP_OTA_WRITE, OP_PING, OP_RAW_READ, OP_RAW_WRITE, OP_READ,
+    OP_SCAN_BUS, OP_SET_BUS_CONFIG, OP_SYNC_WRITE, OP_WRITE, PROTOCOL_VERSION, PT_HEADER_LEN,
+    PT_MAX_PAYLOAD, PT_OVERHEAD, PT_SYNC, SCAN_MASK_LEN,
 };
 use crate::framer::PassthroughFramer;
 
@@ -255,17 +256,103 @@ impl<R, W, B> PassthroughServer<R, W, B> {
                 (status, 0)
             }
             OP_EXIT | OP_EMERGENCY_STOP => (self.exit(), 0),
-            OP_GET_INFO => {
+            OP_GET_INFO | OP_DISCOVER => {
+                let mut descriptors = [BusDescriptor {
+                    bus_id: 0,
+                    mode: BusMode::I2c,
+                    default_baud: 0,
+                    flags: 0,
+                }; MAX_BUS_DESCRIPTORS];
+                let bus_count = self
+                    .buses
+                    .bus_descriptors(&mut descriptors)
+                    .min(MAX_BUS_DESCRIPTORS);
                 let info = DeviceInfo {
                     protocol_version: PROTOCOL_VERSION,
                     supported_buses: self.buses.supported_buses() | BUS_CAP_LOCAL,
                     max_payload: PT_MAX_PAYLOAD as u16,
                     firmware_version: self.buses.firmware_version(),
+                    ota_max_chunk: self.buses.ota_max_chunk(),
+                    bus_count: bus_count as u8,
                 };
-                match info.encode(&mut payload[..DEVICE_INFO_LEN]) {
+                match encode_device_manifest(&info, &descriptors[..bus_count], payload) {
                     Ok(len) => (StatusCode::Ok, len),
                     Err(_) => (StatusCode::ExecutionFault, 0),
                 }
+            }
+            OP_SET_BUS_CONFIG => {
+                if frame.payload.len() < 6 {
+                    return (StatusCode::InvalidLength, 0);
+                }
+                let baud = u32::from_le_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                let timeout_ms = u16::from_le_bytes([frame.payload[4], frame.payload[5]]);
+                (
+                    status_of(self.buses.configure_bus(frame.bus, baud, timeout_ms)),
+                    0,
+                )
+            }
+            OP_OTA_BEGIN => {
+                if !self.buses.all_disarmed() {
+                    return (StatusCode::NotDisarmed, 0);
+                }
+                if frame.payload.len() < 9 {
+                    return (StatusCode::InvalidLength, 0);
+                }
+                let total_size = u32::from_le_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                let crc32 = u32::from_le_bytes([
+                    frame.payload[4],
+                    frame.payload[5],
+                    frame.payload[6],
+                    frame.payload[7],
+                ]);
+                let target_slot = frame.payload[8];
+                (
+                    status_of(self.buses.ota_begin(total_size, crc32, target_slot)),
+                    0,
+                )
+            }
+            OP_OTA_WRITE => {
+                if frame.payload.len() < 4 {
+                    return (StatusCode::InvalidLength, 0);
+                }
+                let offset = u32::from_le_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                (
+                    status_of(self.buses.ota_write(offset, &frame.payload[4..])),
+                    0,
+                )
+            }
+            OP_OTA_COMMIT => {
+                if frame.payload.len() < 4 {
+                    return (StatusCode::InvalidLength, 0);
+                }
+                let crc32 = u32::from_le_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                (status_of(self.buses.ota_commit(crc32)), 0)
+            }
+            OP_OTA_REBOOT => {
+                if !self.buses.all_disarmed() {
+                    return (StatusCode::NotDisarmed, 0);
+                }
+                (status_of(self.buses.ota_reboot()), 0)
             }
             OP_READ => {
                 let len = frame.payload.len();
@@ -367,7 +454,7 @@ impl<R, W, B> PassthroughServer<R, W, B> {
         self.reader
             .read_exact(&mut buf[1..PT_HEADER_LEN])
             .map_err(map_exact_error)?;
-        let len = buf[7] as usize;
+        let len = u16::from_le_bytes([buf[7], buf[8]]) as usize;
         if len > PT_MAX_PAYLOAD {
             return Err(ServerError::Frame(FrameError::PayloadTooLarge));
         }
@@ -435,7 +522,7 @@ impl<R, W, B> PassthroughServer<R, W, B> {
                 .map_err(|e| ServerError::Io(e.kind()))?;
         }
 
-        let mut chunk = [0u8; 128];
+        let mut chunk = [0u8; MAX_FRAME_LEN];
         let read = match self.reader.read(&mut chunk) {
             Ok(n) => n,
             Err(error) => {
@@ -482,6 +569,7 @@ pub fn requires_passthrough(opcode: u8) -> bool {
             | OP_SYNC_WRITE
             | OP_RAW_WRITE
             | OP_RAW_READ
+            | OP_SET_BUS_CONFIG
             | OP_SCAN_BUS
             | OP_KEEPALIVE
             | OP_EMERGENCY_STOP
@@ -924,7 +1012,9 @@ mod tests {
         let mut cursor = 0;
         let mut replies = std::vec![];
         while cursor + PT_OVERHEAD <= stream.tx_len {
-            let len = PT_OVERHEAD + stream.tx[cursor + 7] as usize;
+            let payload_len =
+                u16::from_le_bytes([stream.tx[cursor + 7], stream.tx[cursor + 8]]) as usize;
+            let len = PT_OVERHEAD + payload_len;
             replies.push(decode_frame(&stream.tx[cursor..cursor + len]).unwrap());
             cursor += len;
         }
@@ -935,5 +1025,207 @@ mod tests {
 
     fn bare_strobe() -> u8 {
         0xFF
+    }
+
+    #[test]
+    fn discover_set_bus_config_and_ota_safety_gating() {
+        use crate::codec::{
+            crc32_ieee, decode_device_manifest, BUS_CAP_HOST_OTA, RESP_DISCOVER, RESP_OTA_BEGIN,
+            RESP_OTA_COMMIT, RESP_OTA_REBOOT, RESP_OTA_WRITE, RESP_SET_BUS_CONFIG,
+        };
+
+        struct V2MockBus {
+            inner: MockBus,
+            last_config: Option<(u8, u32, u16)>,
+            ota_buf: [u8; 32],
+            ota_len: usize,
+            ota_committed: bool,
+            ota_rebooted: bool,
+        }
+
+        impl BusAccess for V2MockBus {
+            fn supported_buses(&self) -> u32 {
+                self.inner.supported_buses() | BUS_CAP_HOST_OTA
+            }
+            fn firmware_version(&self) -> u32 {
+                0x0002_0100
+            }
+            fn local_read(&mut self, reg: u16, out: &mut [u8]) -> Result<(), StatusCode> {
+                self.inner.local_read(reg, out)
+            }
+            fn local_write(&mut self, reg: u16, bytes: &[u8]) -> Result<(), StatusCode> {
+                self.inner.local_write(reg, bytes)
+            }
+            fn write(&mut self, b: u8, n: u8, r: u16, bytes: &[u8]) -> Result<(), StatusCode> {
+                self.inner.write(b, n, r, bytes)
+            }
+            fn read(&mut self, b: u8, n: u8, r: u16, out: &mut [u8]) -> Result<(), StatusCode> {
+                self.inner.read(b, n, r, out)
+            }
+            fn send_packet(&mut self, b: u8, p: &[u8]) -> Result<(), StatusCode> {
+                self.inner.send_packet(b, p)
+            }
+            fn scan_i2c(&mut self, b: u8, m: &mut [u8; SCAN_MASK_LEN]) -> Result<(), StatusCode> {
+                self.inner.scan_i2c(b, m)
+            }
+            fn broadcast_disarm(&mut self) -> Result<(), StatusCode> {
+                self.inner.broadcast_disarm()
+            }
+            fn all_disarmed(&mut self) -> bool {
+                self.inner.all_disarmed()
+            }
+            fn set_passthrough_active(&mut self, a: bool) {
+                self.inner.set_passthrough_active(a)
+            }
+            fn bus_descriptors(&self, out: &mut [BusDescriptor]) -> usize {
+                out[0] = BusDescriptor {
+                    bus_id: 0x00,
+                    mode: BusMode::I2c,
+                    default_baud: 400_000,
+                    flags: 0,
+                };
+                out[1] = BusDescriptor {
+                    bus_id: 0x10,
+                    mode: BusMode::UartFullDuplex,
+                    default_baud: 115_200,
+                    flags: 0,
+                };
+                2
+            }
+            fn configure_bus(
+                &mut self,
+                bus: u8,
+                baud: u32,
+                timeout_ms: u16,
+            ) -> Result<(), StatusCode> {
+                self.last_config = Some((bus, baud, timeout_ms));
+                Ok(())
+            }
+            fn ota_max_chunk(&self) -> u16 {
+                16
+            }
+            fn ota_begin(&mut self, total: u32, _crc: u32, _slot: u8) -> Result<(), StatusCode> {
+                self.ota_len = total as usize;
+                Ok(())
+            }
+            fn ota_write(&mut self, offset: u32, chunk: &[u8]) -> Result<(), StatusCode> {
+                let off = offset as usize;
+                self.ota_buf[off..off + chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            }
+            fn ota_commit(&mut self, crc: u32) -> Result<(), StatusCode> {
+                if crc32_ieee(&self.ota_buf[..self.ota_len]) == crc {
+                    self.ota_committed = true;
+                    Ok(())
+                } else {
+                    Err(StatusCode::InvalidCrc)
+                }
+            }
+            fn ota_reboot(&mut self) -> Result<(), StatusCode> {
+                self.ota_rebooted = true;
+                Ok(())
+            }
+        }
+
+        let mut bus = V2MockBus {
+            inner: MockBus::new(),
+            last_config: None,
+            ota_buf: [0; 32],
+            ota_len: 0,
+            ota_committed: false,
+            ota_rebooted: false,
+        };
+        bus.inner.armed = true;
+
+        let mut server = PassthroughServer::new(
+            TestStream::<512>::new(&[]),
+            TestStream::<512>::new(&[]),
+            bus,
+        );
+        let mut out = [0u8; MAX_FRAME_LEN];
+
+        // OP_DISCOVER works in Normal mode and returns BusDescriptor manifest.
+        let (req, len) = request(Frame::request(OP_DISCOVER, BUS_BROADCAST_ALL, 0xFF, 0, &[]));
+        let n = server.handle_frame(&req[..len], 0, &mut out).unwrap();
+        let resp = decode_frame(&out[..n]).unwrap();
+        assert_eq!(resp.opcode, RESP_DISCOVER);
+        assert_eq!(resp.status(), StatusCode::Ok);
+        let mut descs = [BusDescriptor {
+            bus_id: 0,
+            mode: BusMode::I2c,
+            default_baud: 0,
+            flags: 0,
+        }; 4];
+        let (info, count) = decode_device_manifest(resp.payload, &mut descs).unwrap();
+        assert_eq!(info.ota_max_chunk, 16);
+        assert_eq!(count, 2);
+        assert_eq!(descs[1].bus_id, 0x10);
+        assert_eq!(descs[1].default_baud, 115_200);
+
+        // OP_OTA_BEGIN refused while armed.
+        let image = b"bareboot-v2-ota";
+        let crc = crc32_ieee(image);
+        let mut begin_payload = [0u8; 9];
+        begin_payload[0..4].copy_from_slice(&(image.len() as u32).to_le_bytes());
+        begin_payload[4..8].copy_from_slice(&crc.to_le_bytes());
+        begin_payload[8] = 1;
+        let (req, len) = request(Frame::request(
+            OP_OTA_BEGIN,
+            BUS_BROADCAST_ALL,
+            0xFF,
+            0,
+            &begin_payload,
+        ));
+        let n = server.handle_frame(&req[..len], 1, &mut out).unwrap();
+        assert_eq!(decode_frame(&out[..n]).unwrap().status(), StatusCode::NotDisarmed);
+
+        // Disarm and run full OTA + OP_SET_BUS_CONFIG.
+        server.buses_mut().inner.armed = false;
+        let n = server.handle_frame(&req[..len], 2, &mut out).unwrap();
+        let resp = decode_frame(&out[..n]).unwrap();
+        assert_eq!(resp.opcode, RESP_OTA_BEGIN);
+        assert_eq!(resp.status(), StatusCode::Ok);
+
+        let mut write_payload = [0u8; 4 + 15];
+        write_payload[0..4].copy_from_slice(&0u32.to_le_bytes());
+        write_payload[4..].copy_from_slice(image);
+        let (req, len) = request(Frame::request(
+            OP_OTA_WRITE,
+            BUS_BROADCAST_ALL,
+            0xFF,
+            0,
+            &write_payload,
+        ));
+        let n = server.handle_frame(&req[..len], 3, &mut out).unwrap();
+        assert_eq!(decode_frame(&out[..n]).unwrap().opcode, RESP_OTA_WRITE);
+
+        let (req, len) = request(Frame::request(
+            OP_OTA_COMMIT,
+            BUS_BROADCAST_ALL,
+            0xFF,
+            0,
+            &crc.to_le_bytes(),
+        ));
+        let n = server.handle_frame(&req[..len], 4, &mut out).unwrap();
+        assert_eq!(decode_frame(&out[..n]).unwrap().opcode, RESP_OTA_COMMIT);
+        assert!(server.buses().ota_committed);
+
+        let (req, len) = request(Frame::request(OP_OTA_REBOOT, BUS_BROADCAST_ALL, 0xFF, 0, &[]));
+        let n = server.handle_frame(&req[..len], 5, &mut out).unwrap();
+        assert_eq!(decode_frame(&out[..n]).unwrap().opcode, RESP_OTA_REBOOT);
+        assert!(server.buses().ota_rebooted);
+
+        // Enter passthrough and send OP_SET_BUS_CONFIG.
+        let (req, len) = request(Frame::request(OP_ENTER, BUS_BROADCAST_ALL, 0xFF, 0, &[]));
+        server.handle_frame(&req[..len], 6, &mut out).unwrap();
+        let mut cfg = [0u8; 6];
+        cfg[0..4].copy_from_slice(&921_600u32.to_le_bytes());
+        cfg[4..6].copy_from_slice(&150u16.to_le_bytes());
+        let (req, len) = request(Frame::request(OP_SET_BUS_CONFIG, 0x10, 0, 0, &cfg));
+        let n = server.handle_frame(&req[..len], 7, &mut out).unwrap();
+        let resp = decode_frame(&out[..n]).unwrap();
+        assert_eq!(resp.opcode, RESP_SET_BUS_CONFIG);
+        assert_eq!(resp.status(), StatusCode::Ok);
+        assert_eq!(server.buses().last_config, Some((0x10, 921_600, 150)));
     }
 }

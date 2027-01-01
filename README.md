@@ -33,7 +33,8 @@ Legend: `[x]` verified on hardware, `[~]` supported / in progress, `[ ]` pending
 | CH32V303 / V305 / V307 | [~] | [~] | [~] | [-] | [~] |
 | CH32V317 | [~] | [~] | [~] | [-] | [~] |
 | CH32V4X7 / CH32H41X | [ ] | [~] | [~] | [ ] | [-] |
-| CH32L103 / X0 / X3 | [ ] | [~] | [ ] | [-] | [ ] |
+| CH32L103 | [ ] | [~] | [ ] | [-] | [ ] |
+| CH32X0 / X3 | [ ] | [~] | [ ] | [-] | [ ] |
 | CH32L102 | [ ] | [ ] | [ ] | [-] | [ ] |
 | CH641 / CH643 / CH645 | [ ] | [?] | [?] | [ ] | [ ] |
 | CH56x / CH57x / CH58x / CH59x | [ ] | [~] | [-] | [-] | [ ] |
@@ -68,6 +69,7 @@ bareBoot/
 │   ├── rp2350               # RP2350 USB CDC (+ bootrom IMAGE_DEFINITION in binary)
 │   ├── rp2040               # RP2040 USB CDC / UART Multibus (boot2 at flash origin)
 │   ├── ch32v203             # CH32V203 USB CDC / UART Multibus (RISC-V)
+│   ├── ch32l103             # CH32L103 UART Multibus / single-wire (RISC-V, 6 variants)
 │   └── nrf52840             # nRF52840 USB CDC (`usb`, default) / UARTE0 (`uart`)
 ├── host/                    # Host-side flashing tools and scripts
 │   ├── bareboot-client      # Headless Katapult flashing client library
@@ -130,6 +132,7 @@ boot-window/CRC/journal/jump lifecycle to `bareboot_core::BootRunner`:
 | `rp2350` | `thumbv8m.main-none-eabihf` | USB CDC (embassy-usb bridge) | Cortex-M | 28 KiB (`0x10007000` journal) | core monotonic journal | 21,792 B |
 | `rp2040` | `thumbv6m-none-eabi` | USB CDC (feature: UART Multibus) | Cortex-M | 28 KiB + 256 B boot2 | core monotonic journal | 25,680 B (MB: 18,480 B) |
 | `ch32v203` | `riscv32imc-unknown-none-elf` | USB CDC (feature: UART Multibus) | RISC-V (`bareboot-arch-riscv`) | 28 KiB (`0x08007000` journal, app `0x08008000`) | core monotonic journal | 25,582 B (MB: 16,056 B) |
+| `ch32l103` | `riscv32imac-unknown-none-elf` | UART Multibus (default) / single-wire | RISC-V (`bareboot-arch-riscv`) | 16 KiB (`0x08004000` journal, app `0x08005000`) | core monotonic journal | 16,112 B (text 16,088 + data 24) 🔶 |
 | `nrf52840` | `thumbv7em-none-eabihf` | USB CDC (`usb`, default) / UARTE0 (`uart`) | Cortex-M | 32 KiB (journal `0x00008000`, app `0x00009000`) | core monotonic journal | 21,048 B / 11,708 B 🔶 |
 
 Verification is code-only for the RP/CH32 migrations and the nRF52840 platform

@@ -201,17 +201,9 @@ impl TargetCommunicationPortConfig {
         }
         if proto == "uart-multibus" {
             let has_split = self.tx_scl_pin.is_some() && self.rx_sda_pin.is_some();
-            if self.de_pin.is_some() {
-                // RS-485 half-duplex: a TX/RX pair is sufficient with DE; the
-                // DOWN/UP split pair maps onto the same fields.
-                if !has_split {
-                    return Err(format!(
-                        "[communication.{port_name}]: protocol 'uart-multibus' with 'de_pin' requires 'tx_pin' + 'rx_pin' (or 'down_pin' + 'up_pin')"
-                    ));
-                }
-            } else if !has_split {
+            if !has_split {
                 return Err(format!(
-                    "[communication.{port_name}]: protocol 'uart-multibus' requires 'down_pin' + 'up_pin' (or 'tx_pin' + 'rx_pin')"
+                    "[communication.{port_name}]: protocol 'uart-multibus' requires 'tx_pin' + 'rx_pin'"
                 ));
             }
         }

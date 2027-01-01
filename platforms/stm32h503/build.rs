@@ -247,6 +247,8 @@ struct ParsedBoardToml {
     host_down: Option<(char, u8)>,
     /// UART Multibus explicit UP (node TX -> host RX, shared) pin.
     host_up: Option<(char, u8)>,
+    /// True when `data_pin` was specified for single-wire `HDSEL` mode.
+    host_data_pin_set: bool,
     host_bitrate: u32,
     host_static_addr: u8,
     universal_led: Option<String>,
@@ -277,6 +279,7 @@ impl Default for ParsedBoardToml {
             host_sda: ('B', 4),
             host_down: None,
             host_up: None,
+            host_data_pin_set: false,
             host_bitrate: 250_000,
             host_static_addr: 0x40,
             universal_led: Some("!PA1".to_string()),
@@ -372,12 +375,9 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
             s if is_bootloader_host_port(s) => match key {
                 "protocol" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_protocol = s.to_ascii_lowercase(); },
                 "peripheral" => if let Some(s) = strip_toml_str(v_raw) { cfg.host_peripheral = s.to_ascii_uppercase(); },
-                "scl_pin" | "tx_pin" | "tx_scl_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_scl = s; },
-                "sda_pin" | "rx_pin" | "rx_sda_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_sda = s; },
-                // UART Multibus (D5): explicit direction-named pins; these
-                // intentionally do NOT fall back to scl/sda semantics.
-                "down_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_down = Some(s); },
-                "up_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_up = Some(s); },
+                "scl_pin" | "tx_pin" | "tx_scl_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_scl = s; cfg.host_up = Some(s); },
+                "sda_pin" | "rx_pin" | "rx_sda_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_sda = s; cfg.host_down = Some(s); },
+                "data_pin" => if let Some(s) = strip_toml_str(v_raw).and_then(|p| parse_gpio_port_pin(&p)) { cfg.host_up = Some(s); cfg.host_down = Some(s); cfg.host_sda = s; cfg.host_scl = s; cfg.host_data_pin_set = true; },
                 "bitrate" => if let Some(v) = parse_num_u32(v_raw) { cfg.host_bitrate = v; },
                 "address" => if let Some(v) = parse_num_u32(v_raw) { cfg.host_static_addr = v as u8; },
                 _ => {}
@@ -443,18 +443,18 @@ fn parse_board_toml(toml_text: &str) -> ParsedBoardToml {
     cfg.app_origin = derived.app_base;
     cfg.app_size = derived.app_size;
 
-    // UART Multibus (task 1.5, design D5): down_pin/up_pin are REQUIRED and
-    // explicit — never tx_scl_pin/rx_sda_pin (whose direction meaning is the
-    // opposite of multibus on the existing Miniata UART profile). DOWN is
-    // the USART RX pin (host TX -> node), UP is the USART TX pin (node ->
-    // host, shared/GPIO-switched). Map them onto the generated SCL/SDA
-    // const names so clock-enable plumbing keeps working.
-    if cfg.host_protocol == "uart-multibus" {
+    // UART Multibus / Single-Wire / RS-485: uses standard tx_pin (UP/TX) and
+    // rx_pin (DOWN/RX), or data_pin (HDSEL). Map them onto the generated
+    // SCL/SDA const names so clock-enable plumbing keeps working.
+    if matches!(
+        cfg.host_protocol.as_str(),
+        "uart-multibus" | "uart-single-wire" | "rs485"
+    ) {
         let down = cfg.host_down.expect(
-            "[communication] protocol: uart-multibus requires an explicit down_pin (USART RX, host TX -> node)",
+            "[communication] multi-drop UART requires rx_pin (or data_pin for uart-single-wire)",
         );
         let up = cfg.host_up.expect(
-            "[communication] protocol: uart-multibus requires an explicit up_pin (USART TX, node -> host)",
+            "[communication] multi-drop UART requires tx_pin (or data_pin for uart-single-wire)",
         );
         cfg.host_scl = down;
         cfg.host_sda = up;
@@ -488,7 +488,8 @@ fn main() {
     // Compile-time host transport selection. `protocol` comes from
     // `[communication.*]`; `peripheral` selects I2C1/I2C2/I3C1/I3C2/USART1.
     let protocol = parsed.host_protocol.as_str();
-    let peripheral = if (protocol == "uart" || protocol == "uart-multibus") && parsed.host_peripheral == "I3C2" {
+    let is_hdsel = protocol == "uart-single-wire" && parsed.host_data_pin_set;
+    let peripheral = if matches!(protocol, "uart" | "uart-multibus" | "uart-single-wire") && parsed.host_peripheral == "I3C2" {
         "USART1"
     } else {
         parsed.host_peripheral.as_str()
@@ -497,7 +498,7 @@ fn main() {
         if !peripheral.starts_with("USB") {
             panic!("host protocol 'usb' conflicts with peripheral '{peripheral}' (expected USB peripheral, e.g. USBFS)");
         }
-    } else if protocol == "uart" || protocol == "uart-multibus" {
+    } else if matches!(protocol, "uart" | "uart-multibus" | "uart-single-wire") {
         if !peripheral.starts_with("USART") {
             panic!("host protocol '{protocol}' conflicts with peripheral '{peripheral}' (expected USART peripheral)");
         }
@@ -515,18 +516,25 @@ fn main() {
         "i3c" => println!("cargo:rustc-cfg=host_i3c"),
         "uart" => println!("cargo:rustc-cfg=host_uart"),
         "uart-multibus" => println!("cargo:rustc-cfg=host_uart_multibus"),
+        "uart-single-wire" => {
+            println!("cargo:rustc-cfg=host_uart_multibus");
+            if is_hdsel {
+                println!("cargo:rustc-cfg=uart_wire_single_hdsel");
+            }
+        }
         "usb" => {
             if std::env::var_os("CARGO_FEATURE_HOST_USB").is_none() {
                 panic!("host protocol 'usb' requires --features host-usb");
             }
             println!("cargo:rustc-cfg=host_usb");
         }
-        other => panic!("unsupported host protocol '{other}' (expected 'i2c', 'i3c', 'uart', 'uart-multibus', or 'usb')"),
+        other => panic!("unsupported host protocol '{other}' (expected 'i2c', 'i3c', 'uart', 'uart-multibus', 'uart-single-wire', or 'usb')"),
     }
     println!("cargo:rustc-check-cfg=cfg(host_i2c)");
     println!("cargo:rustc-check-cfg=cfg(host_i3c)");
     println!("cargo:rustc-check-cfg=cfg(host_uart)");
     println!("cargo:rustc-check-cfg=cfg(host_uart_multibus)");
+    println!("cargo:rustc-check-cfg=cfg(uart_wire_single_hdsel)");
     println!("cargo:rustc-check-cfg=cfg(host_usb)");
 
     let mut safe_pins = toml_safe_pins;
@@ -597,7 +605,7 @@ fn main() {
 
     // UART Multibus always boots at the 115200 discovery tier (task 1.5);
     // the operating tier is raised per-session via channel-0 SET_BAUD.
-    let host_bitrate = if protocol == "uart-multibus" { 115_200 } else { parsed.host_bitrate };
+    let host_bitrate = if matches!(protocol, "uart-multibus" | "uart-single-wire") { 115_200 } else { parsed.host_bitrate };
     let (down_port, down_pin) = parsed.host_down.unwrap_or(parsed.host_scl);
     let (up_port, up_pin) = parsed.host_up.unwrap_or(parsed.host_sda);
     let board_cfg_rs = format!(
@@ -624,7 +632,9 @@ fn main() {
          pub const HOST_DOWN_PORT: char = '{down_port}';\n\
          pub const HOST_DOWN_PIN: u8 = {down_pin};\n\
          pub const HOST_UP_PORT: char = '{up_port}';\n\
-         pub const HOST_UP_PIN: u8 = {up_pin};\n",
+         pub const HOST_UP_PIN: u8 = {up_pin};\n\
+         #[allow(dead_code)]\n\
+         pub const HOST_HDSEL: bool = {is_hdsel};\n",
         parsed.boot_window_ms,
         parsed.host_static_addr,
         parsed.host_scl.0,

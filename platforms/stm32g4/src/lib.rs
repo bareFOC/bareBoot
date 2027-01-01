@@ -1056,6 +1056,29 @@ impl UartMultibusHal for G4UartMultibusHal {
             }
         }
     }
+
+    fn set_rx_enabled(&mut self, enable: bool) {
+        // SAFETY: USART_CR1.RE (bit 2) toggles receiver without disabling UE.
+        unsafe {
+            let cr1 = read_volatile(USART_CR1);
+            if enable {
+                write_volatile(USART_CR1, cr1 | (1 << 2));
+            } else {
+                write_volatile(USART_CR1, cr1 & !(1 << 2));
+            }
+        }
+    }
+
+    fn flush_rx(&mut self) {
+        // SAFETY: Drain RDR while RXNE (bit 5) is set to discard single-wire echo.
+        unsafe {
+            let mut spins = 0u32;
+            while (read_volatile(USART_ISR) & (1 << 5)) != 0 && spins < 64 {
+                let _ = read_volatile(USART_RDR);
+                spins += 1;
+            }
+        }
+    }
 }
 
 #[cfg(host_uart_multibus)]

@@ -58,7 +58,7 @@ impl PassthroughFramer {
             FramerState::Header(pos) => {
                 out[pos] = byte;
                 if pos + 1 == PT_HEADER_LEN {
-                    let len = out[7] as usize;
+                    let len = u16::from_le_bytes([out[7], out[8]]) as usize;
                     if out[1] != PROTOCOL_VERSION || len > PT_MAX_PAYLOAD {
                         self.reset();
                         return None;
@@ -127,7 +127,7 @@ mod tests {
         let first = frame(OP_RAW_WRITE, &[1, 2, 3]);
         let second = frame(OP_READ, &[0u8; 4]);
         let mut bytes = std::vec![0x00, 0x11, 0x22];
-        bytes.extend_from_slice(&first[..11]); // truncated: CRC bytes missing
+        bytes.extend_from_slice(&first[..PT_HEADER_LEN + 3]); // truncated: CRC bytes missing
         bytes.extend_from_slice(&[0x00, 0x00]); // stand-in for the missing CRC
         bytes.extend_from_slice(&second[..PT_OVERHEAD + 4]);
         // The corrupt frame must be dropped; the following valid one delivered.
@@ -182,14 +182,16 @@ mod tests {
     #[test]
     fn invalid_version_and_oversize_length_are_dropped() {
         let mut bytes = frame(OP_READ, &[1]);
-        bytes[1] = 0x02;
+        bytes[1] = 0x01; // v1 version must be rejected
         let mut framer = PassthroughFramer::new();
         let mut out = [0u8; MAX_FRAME_LEN];
         for &byte in &bytes[..PT_OVERHEAD + 1] {
             assert!(framer.push_byte(byte, &mut out).is_none());
         }
         let mut bytes = frame(OP_READ, &[1]);
-        bytes[7] = 200;
+        let oversize = (PT_MAX_PAYLOAD as u16 + 1).to_le_bytes();
+        bytes[7] = oversize[0];
+        bytes[8] = oversize[1];
         for &byte in &bytes[..PT_HEADER_LEN] {
             assert!(framer.push_byte(byte, &mut out).is_none());
         }

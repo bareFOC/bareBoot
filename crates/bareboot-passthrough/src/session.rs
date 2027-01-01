@@ -1,23 +1,24 @@
-//! Byte-stream-generic host session for protocol v1.1.
+//! Byte-stream-generic host session for protocol v2.
 //!
 //! `PassthroughSession<IO>` works over any `std::io::Read + std::io::Write`.
 //! It scans for `0xA5` instead of assuming aligned frames, validates the CRC,
 //! and discards stale/delayed frames whose opcode does not match the request
 //! (a critical property on serial links where an old reply can arrive just
-//! after a retry). `OP_RAW_WRITE` / `OP_RAW_READ` replace the v1.0
-//! `0x0188` / `0xFFFF` register-pointer workarounds.
+//! after a retry).
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::vec::Vec;
-use std::vec;
 use std::time::Duration;
+use std::vec;
+use std::vec::Vec;
 
 use crate::codec::{
-    decode_frame, encode_frame, response_opcode, DeviceInfo, Frame, FrameError, ScanMask,
-    StatusCode, BUS_BROADCAST_ALL, BUS_I2C_BASE, DEVICE_INFO_LEN, MAX_FRAME_LEN, OP_ENTER,
-    OP_EXIT, OP_GET_INFO, OP_KEEPALIVE, OP_PING, OP_READ, OP_SCAN_BUS,
-    OP_WRITE, PT_HEADER_LEN, PT_MAX_PAYLOAD, PT_OVERHEAD, PT_SYNC, SCAN_MASK_LEN,
+    decode_device_manifest, decode_frame, encode_frame, response_opcode, BusDescriptor, BusMode,
+    DeviceInfo, Frame, FrameError, ScanMask, StatusCode, BUS_BROADCAST_ALL, BUS_I2C_BASE,
+    DEVICE_INFO_LEN, MAX_BUS_DESCRIPTORS, MAX_FRAME_LEN, OP_DISCOVER, OP_ENTER, OP_EXIT,
+    OP_GET_INFO, OP_KEEPALIVE, OP_OTA_BEGIN, OP_OTA_COMMIT, OP_OTA_REBOOT, OP_OTA_WRITE, OP_PING,
+    OP_READ, OP_SCAN_BUS, OP_SET_BUS_CONFIG, OP_WRITE, PT_HEADER_LEN, PT_MAX_PAYLOAD, PT_OVERHEAD,
+    PT_SYNC, SCAN_MASK_LEN,
 };
 
 const NODE_ALL: u8 = 0xFF;
@@ -229,7 +230,7 @@ impl<IO: Read + Write> PassthroughSession<IO> {
             }
             rx[0] = PT_SYNC;
             self.read_exact_until(&mut rx[1..PT_HEADER_LEN], deadline)?;
-            let payload_len = rx[7] as usize;
+            let payload_len = u16::from_le_bytes([rx[7], rx[8]]) as usize;
             if payload_len > PT_MAX_PAYLOAD {
                 continue;
             }
@@ -338,11 +339,100 @@ impl<IO: Read + Write> PassthroughSession<IO> {
         Ok(())
     }
 
-    /// Negotiate protocol version and bus capabilities.
+    /// Negotiate protocol version and bus capabilities (header only).
     pub fn get_info(&mut self) -> Result<DeviceInfo, SessionError> {
         let (_, payload) = self.exchange(OP_GET_INFO, BUS_I2C_BASE, 0, 0, 0, &[])?;
         DeviceInfo::decode(&payload[..payload.len().min(DEVICE_INFO_LEN)])
             .map_err(SessionError::Codec)
+    }
+
+    /// Query the full `OP_GET_INFO` manifest including all [`BusDescriptor`] entries.
+    pub fn get_manifest(&mut self) -> Result<(DeviceInfo, Vec<BusDescriptor>), SessionError> {
+        let (_, payload) = self.exchange(OP_GET_INFO, BUS_I2C_BASE, 0, 0, 0, &[])?;
+        let mut descs = [BusDescriptor {
+            bus_id: 0,
+            mode: BusMode::I2c,
+            default_baud: 0,
+            flags: 0,
+        }; MAX_BUS_DESCRIPTORS];
+        let (info, count) =
+            decode_device_manifest(&payload, &mut descs).map_err(SessionError::Codec)?;
+        Ok((info, descs[..count].to_vec()))
+    }
+
+    /// Send an `OP_DISCOVER` probe over this session and decode the manifest.
+    pub fn discover(&mut self) -> Result<(DeviceInfo, Vec<BusDescriptor>), SessionError> {
+        let (_, payload) = self.exchange(OP_DISCOVER, BUS_I2C_BASE, 0, 0, 0, &[])?;
+        let mut descs = [BusDescriptor {
+            bus_id: 0,
+            mode: BusMode::I2c,
+            default_baud: 0,
+            flags: 0,
+        }; MAX_BUS_DESCRIPTORS];
+        let (info, count) =
+            decode_device_manifest(&payload, &mut descs).map_err(SessionError::Codec)?;
+        Ok((info, descs[..count].to_vec()))
+    }
+
+    /// Configure downstream `bus` baud rate and timeout in a single frame (`OP_SET_BUS_CONFIG`).
+    pub fn configure_bus(
+        &mut self,
+        bus: u8,
+        baud: u32,
+        timeout_ms: u16,
+    ) -> Result<(), SessionError> {
+        self.ensure_entered()?;
+        let mut payload = [0u8; 6];
+        payload[0..4].copy_from_slice(&baud.to_le_bytes());
+        payload[4..6].copy_from_slice(&timeout_ms.to_le_bytes());
+        self.exchange(OP_SET_BUS_CONFIG, bus, 0, 0, 0, &payload)?;
+        Ok(())
+    }
+
+    /// Begin a host board OTA self-update (`OP_OTA_BEGIN`).
+    pub fn ota_begin(
+        &mut self,
+        total_size: u32,
+        crc32: u32,
+        target_slot: u8,
+    ) -> Result<(), SessionError> {
+        let mut payload = [0u8; 9];
+        payload[0..4].copy_from_slice(&total_size.to_le_bytes());
+        payload[4..8].copy_from_slice(&crc32.to_le_bytes());
+        payload[8] = target_slot;
+        self.exchange(OP_OTA_BEGIN, BUS_BROADCAST_ALL, NODE_ALL, 0, 0, &payload)?;
+        Ok(())
+    }
+
+    /// Write an idempotent host board OTA chunk (`OP_OTA_WRITE`).
+    pub fn ota_write(&mut self, offset: u32, chunk: &[u8]) -> Result<(), SessionError> {
+        if 4 + chunk.len() > PT_MAX_PAYLOAD {
+            return Err(SessionError::Codec(FrameError::PayloadTooLarge));
+        }
+        let mut payload = Vec::with_capacity(4 + chunk.len());
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(chunk);
+        self.exchange(OP_OTA_WRITE, BUS_BROADCAST_ALL, NODE_ALL, 0, 0, &payload)?;
+        Ok(())
+    }
+
+    /// Verify staged host board OTA image CRC32 and mark inactive slot bootable (`OP_OTA_COMMIT`).
+    pub fn ota_commit(&mut self, crc32: u32) -> Result<(), SessionError> {
+        self.exchange(
+            OP_OTA_COMMIT,
+            BUS_BROADCAST_ALL,
+            NODE_ALL,
+            0,
+            0,
+            &crc32.to_le_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// Reboot host board into the newly committed OTA image (`OP_OTA_REBOOT`).
+    pub fn ota_reboot(&mut self) -> Result<(), SessionError> {
+        self.exchange(OP_OTA_REBOOT, BUS_BROADCAST_ALL, NODE_ALL, 0, 0, &[])?;
+        Ok(())
     }
 
     /// Read registers from `node` on `bus`, returning the byte count received.
@@ -487,12 +577,14 @@ mod tests {
                 OP_ENTER | OP_EXIT | OP_KEEPALIVE | OP_PING | OP_RAW_WRITE | OP_WRITE => {
                     (request.opcode, StatusCode::Ok, vec![])
                 }
-                OP_GET_INFO => {
+                OP_GET_INFO | OP_DISCOVER => {
                     let info = DeviceInfo {
                         protocol_version: crate::codec::PROTOCOL_VERSION,
                         supported_buses: crate::codec::BUS_CAP_I2C,
                         max_payload: PT_MAX_PAYLOAD as u16,
                         firmware_version: 7,
+                        ota_max_chunk: 480,
+                        bus_count: 0,
                     };
                     let mut payload = [0u8; DEVICE_INFO_LEN];
                     info.encode(&mut payload).unwrap();

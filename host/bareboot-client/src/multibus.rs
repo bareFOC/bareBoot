@@ -81,6 +81,7 @@ pub struct SerialMultibusBus<I: MultibusByteIo> {
     baud: u32,
     discovery_window: Duration,
     joint_map: HashMap<u64, String>,
+    last_alert_pending: bool,
 }
 
 impl<I: MultibusByteIo> SerialMultibusBus<I> {
@@ -91,7 +92,13 @@ impl<I: MultibusByteIo> SerialMultibusBus<I> {
             baud,
             discovery_window: discovery_window(baud),
             joint_map: HashMap::new(),
+            last_alert_pending: false,
         }
+    }
+
+    /// Returns whether the most recently matched reply envelope carried `CTRL_ALERT_PENDING`.
+    pub fn last_alert_pending(&self) -> bool {
+        self.last_alert_pending
     }
 
     pub fn with_discovery_window(mut self, window: Duration) -> Self {
@@ -455,6 +462,7 @@ impl<I: MultibusByteIo> SerialMultibusBus<I> {
                         && ctrl_channel(c) == channel
                         && bareboot_protocol::multibus::ctrl_dir(c);
                     if mine {
+                        self.last_alert_pending = bareboot_protocol::multibus::ctrl_alert(c);
                         return Ok(buf[payload_offset..payload_offset + payload_len].to_vec());
                     }
                     // Wrong-node / foreign reply: never surface it.
