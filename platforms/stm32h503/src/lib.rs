@@ -74,6 +74,9 @@ const SYST_CSR: *mut u32 = 0xE000_E010 as *mut u32;
 const SYST_RVR: *mut u32 = 0xE000_E014 as *mut u32;
 const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 
+#[cfg(host_i2c)]
+const BLOCK_SIZE: usize = 64;
+#[cfg(not(host_i2c))]
 const BLOCK_SIZE: usize = 1008;
 
 #[cfg(host_i3c)]

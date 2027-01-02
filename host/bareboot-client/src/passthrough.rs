@@ -200,6 +200,7 @@ fn retryable(error: &SessionError) -> bool {
     matches!(
         error,
         SessionError::Status(StatusCode::BusNak | StatusCode::BusTimeout)
+            | SessionError::Timeout
     )
 }
 
@@ -764,5 +765,102 @@ mod tests {
         assert!(b.committed);
         assert!(b.rebooted);
         assert_eq!(progress, vec![(256, 700), (512, 700), (700, 700)]);
+    }
+
+    /// Loopback bridge that drops the first `drop_replies` passthrough replies
+    /// (causing `SessionError::Timeout` on the host) before replying normally.
+    struct TimeoutBridge {
+        inner: LoopBridge,
+        drop_replies: Rc<Cell<u32>>,
+    }
+
+    impl Read for TimeoutBridge {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for TimeoutBridge {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let before = self.inner.pending.len();
+            let written = self.inner.write(buf)?;
+            if self.drop_replies.get() > 0 && self.inner.pending.len() > before {
+                self.inner.pending.pop_back();
+                self.drop_replies.set(self.drop_replies.get() - 1);
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn timeout_mid_exchange_retries_and_succeeds() {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let drop_replies = Rc::new(Cell::new(0u32));
+        let io = TimeoutBridge {
+            inner: LoopBridge::new(writes.clone()),
+            drop_replies: drop_replies.clone(),
+        };
+        let mut bus = PassthroughBus::from_stream(io, Duration::from_millis(20));
+        bus.enter().unwrap();
+
+        // Drop the reply to the first OP_RAW_WRITE so the session returns
+        // `SessionError::Timeout`; outer exchange deadline permits a retry.
+        drop_replies.set(1);
+
+        let mut request = [0u8; 64];
+        let request_len = bareboot_protocol::encode_frame(
+            bareboot_protocol::commands::CONNECT,
+            &[0u8; 8],
+            &mut request,
+        )
+        .unwrap();
+        let response = bus
+            .exchange(&request[..request_len], Duration::from_millis(300))
+            .unwrap();
+
+        let mut expected = [0u8; 64];
+        let expected_len = bareboot_protocol::encode_frame(
+            bareboot_protocol::responses::ACK,
+            &[0u8; 8],
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(response, expected[..expected_len]);
+        assert_eq!(drop_replies.get(), 0, "the dropped reply was consumed");
+        assert_eq!(writes.borrow().len(), 2, "retried raw write after timeout");
+    }
+
+    #[test]
+    fn timeout_past_deadline_returns_error() {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let drop_replies = Rc::new(Cell::new(0u32));
+        let io = TimeoutBridge {
+            inner: LoopBridge::new(writes.clone()),
+            drop_replies: drop_replies.clone(),
+        };
+        let mut bus = PassthroughBus::from_stream(io, Duration::from_millis(20));
+        bus.enter().unwrap();
+
+        // Drop more replies than the outer exchange deadline can wait out.
+        drop_replies.set(50);
+
+        let mut request = [0u8; 64];
+        let request_len = bareboot_protocol::encode_frame(
+            bareboot_protocol::commands::CONNECT,
+            &[0u8; 8],
+            &mut request,
+        )
+        .unwrap();
+        let err = bus
+            .exchange(&request[..request_len], Duration::from_millis(35))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("passthrough response timeout"),
+            "unexpected error: {err}"
+        );
     }
 }
